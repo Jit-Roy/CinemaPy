@@ -312,7 +312,7 @@ class MainWindow(QMainWindow):
         nav_style = """
             QPushButton {
                 background-color: transparent; color: #A0AEC0; text-align: left;
-                padding: 12px 16px; border-radius: 8px; font-size: 14px; font-weight: 500; border: none;
+                padding: 12px 16px; border-radius: 8px; font-size: 14px; font-weight: 500; border: none; outline: none;
             }
             QPushButton:hover {
                 color: #FFFFFF; background-color: #1A1C23;
@@ -382,6 +382,18 @@ class MainWindow(QMainWindow):
         self.settings_btn.toggled.connect(self.update_nav_icons)
         layout.addWidget(self.settings_btn)
 
+        for btn in (
+            self.discover_btn,
+            self.movies_btn,
+            self.tv_btn,
+            self.col_btn,
+            self.wish_btn,
+            self.analytics_btn,
+            self.downloads_btn,
+            self.settings_btn,
+        ):
+            btn.setFocusPolicy(Qt.NoFocus)
+
         self.discover_btn.setChecked(True)
         self.update_nav_icons()
         
@@ -414,7 +426,7 @@ class MainWindow(QMainWindow):
         nav_style = f"""
             QPushButton {{
                 background-color: transparent; color: #A0AEC0; text-align: left;
-                padding: 12px 16px; border-radius: 8px; font-size: 14px; font-weight: 500; border: none;
+                padding: 12px 16px; border-radius: 8px; font-size: 14px; font-weight: 500; border: none; outline: none;
             }}
             QPushButton:hover {{
                 color: #FFFFFF; background-color: #1A1C23;
@@ -473,6 +485,8 @@ class MainWindow(QMainWindow):
 
         # Restore this tab's own saved search text LAST so nothing can overwrite it
         if hasattr(self, "search_bar"):
+            if self.search_bar.hasFocus():
+                self.search_bar.clearFocus()
             self.search_bar.blockSignals(True)
             self.search_bar.setText(self.tab_search_texts.get(index, ""))
             self.search_bar.blockSignals(False)
@@ -683,6 +697,7 @@ class MainWindow(QMainWindow):
 
         # ── Input ──────────────────────────────────────────────────────────────
         self.search_bar = QLineEdit()
+        self.search_bar.setFocusPolicy(Qt.ClickFocus)
         self.search_bar.setPlaceholderText("Search for a movie, TV show, or actor...")
         self.search_bar.setStyleSheet("""
             QLineEdit {
