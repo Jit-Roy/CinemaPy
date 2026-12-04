@@ -24,7 +24,6 @@ Thumbs.db
 # Build output
 build/
 dist/
-installer/output/
 vendor/
 bin/*.exe
 

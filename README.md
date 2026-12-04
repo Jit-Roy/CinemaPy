@@ -75,7 +75,7 @@
 
 ## Running Locally
 
-<span style="color:red">**Note:** *Tested for Windows 11. Pre-built release installers bundle FFmpeg automatically (`ffmpeg.exe`); when running from source, ensure Google Chrome is installed and [FFmpeg](https://ffmpeg.org/) is on PATH (or in `bin/`).*</span>
+<span style="color:red">**Note:** *Tested for Windows 11. Pre-built releases bundle FFmpeg automatically (`ffmpeg.exe`); when running from source, ensure Google Chrome is installed and [FFmpeg](https://ffmpeg.org/) is on PATH (or in `bin/`).*</span>
 
 To run the application from source, make sure you have Python installed, then follow these steps:
 
@@ -110,13 +110,12 @@ All configuration and bounded caches live under `%LOCALAPPDATA%\CinemaPy\`:
 
 ---
 
-## Building Release & Installer
+## Building Release
 
 To bundle the standalone Windows release (`dist/CinemaPy/`, including `ffmpeg.exe`):
 ```bash
 pyinstaller CinemaPy.spec --noconfirm
 ```
-Then compile [`installer/CinemaPy.iss`](installer/CinemaPy.iss) with Inno Setup to produce the Windows installer in `installer/output/`.
 
 ---
 
