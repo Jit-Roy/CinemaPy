@@ -2,9 +2,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QPushButton, QScrollArea, QFrame, QSizePolicy)
 from PySide6.QtCore import Qt, QRunnable, QThreadPool, Signal, QObject
 from PySide6.QtGui import QPixmap, QIcon, QImage
-import requests
 import tmdb_api
-from ui.movie_card import RoundedImage, ImageLoader, MovieCard
+from ui.movie_card import RoundedImage, ImageLoader, MovieCard, get_cached_pixmap, put_cached_pixmap, get_image_pool
 from ui.components import HorizontalCarousel
 
 PERSON_CACHE = {}
@@ -141,31 +140,24 @@ class PersonPage(QWidget):
             url = data["profile_path"]
             dpr = self.devicePixelRatioF()
             target_size = (int(200 * dpr), int(300 * dpr))
-            
-            cached_bytes = ImageLoader.check_mem_cache(url)
-            if cached_bytes:
-                img = QImage()
-                if img.loadFromData(cached_bytes):
-                    scaled_img = img.scaled(target_size[0], target_size[1], Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                    pixmap = QPixmap.fromImage(scaled_img)
-                    pixmap.setDevicePixelRatio(dpr)
-                    img_label.setPixmap(pixmap)
-                else:
-                    img_label.setText("No Image")
+            cached_pix = get_cached_pixmap(url, target_size[0], target_size[1])
+            if cached_pix is not None:
+                img_label.setPixmap(cached_pix)
             else:
                 loader = ImageLoader(url, target_size=target_size)
-                def on_img(img, label=img_label):
+                def on_img(img, label=img_label, u=url, tw=target_size[0], th=target_size[1]):
                     if img:
                         try:
                             pixmap = QPixmap.fromImage(img)
                             pixmap.setDevicePixelRatio(self.devicePixelRatioF())
+                            put_cached_pixmap(u, tw, th, pixmap)
                             label.setPixmap(pixmap)
                         except Exception as e:
                             print(f"Exception setting pixmap: {e}")
                     else:
                         label.setText("No Image")
                 loader.signals.finished_img.connect(on_img)
-                QThreadPool.globalInstance().start(loader)
+                get_image_pool().start(loader)
         else:
             img_label.setText("No Image")
             

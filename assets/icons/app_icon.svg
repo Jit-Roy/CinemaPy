@@ -1,22 +1,25 @@
-<svg viewBox="60 60 392 392" xmlns="http://www.w3.org/2000/svg">
-<g transform="translate(51,-44)">
-<circle cx="205" cy="300" r="178" fill="#b0b0b0" stroke="#000000" stroke-width="17"/>
-<circle cx="70" cy="238" r="6" fill="#000000"/>
-<path d="M55,265 C48,285 46,308 50,330" fill="none" stroke="#000000" stroke-width="10" stroke-linecap="round"/>
-<circle cx="168" cy="222" r="46" fill="#000000"/>
-<circle cx="159.5" cy="230.5" r="42" fill="#ffffff"/>
-<circle cx="168" cy="222" r="46" fill="none" stroke="#000000" stroke-width="11"/>
-<circle cx="278" cy="215" r="48" fill="#000000"/>
-<circle cx="268.1" cy="224.9" r="42" fill="#ffffff"/>
-<circle cx="278" cy="215" r="48" fill="none" stroke="#000000" stroke-width="11"/>
-<circle cx="118" cy="330" r="49" fill="#000000"/>
-<circle cx="108.8" cy="339.2" r="44" fill="#ffffff"/>
-<circle cx="118" cy="330" r="49" fill="none" stroke="#000000" stroke-width="11"/>
-<circle cx="218" cy="398" r="47" fill="#000000"/>
-<circle cx="206.0" cy="410.0" r="38" fill="#ffffff"/>
-<circle cx="218" cy="398" r="47" fill="none" stroke="#000000" stroke-width="11"/>
-<circle cx="312" cy="322" r="47" fill="#000000"/>
-<circle cx="301.4" cy="332.6" r="40" fill="#ffffff"/>
-<circle cx="312" cy="322" r="47" fill="none" stroke="#000000" stroke-width="11"/>
-</g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="t">
+  <title id="t">Stack of cinema tickets, the front one with a play cutout and a star on the stub</title>
+  <defs>
+    <mask id="cutouts">
+      <rect width="512" height="512" fill="white"/>
+      <g fill="black">
+        <rect x="331.5" y="180" width="5" height="12" rx="2.5"/>
+        <rect x="331.5" y="200" width="5" height="12" rx="2.5"/>
+        <rect x="331.5" y="220" width="5" height="12" rx="2.5"/>
+        <rect x="331.5" y="240" width="5" height="12" rx="2.5"/>
+        <rect x="331.5" y="260" width="5" height="12" rx="2.5"/>
+        <rect x="331.5" y="280" width="5" height="12" rx="2.5"/>
+        <rect x="331.5" y="300" width="5" height="12" rx="2.5"/>
+        <rect x="331.5" y="320" width="5" height="12" rx="2.5"/>
+        <path d="M171 218V294L231 256Z" stroke="black" stroke-width="10" stroke-linejoin="round"/>
+        <polygon points="391,232 396.9,247.9 413.8,248.6 400.5,259.1 405.1,275.4 391,266 376.9,275.4 381.5,259.1 368.2,248.6 385.1,247.9" stroke="black" stroke-width="3" stroke-linejoin="round"/>
+      </g>
+    </mask>
+  </defs>
+  <g transform="translate(249 247) rotate(-20) scale(1.18) translate(-256 -234)" mask="url(#cutouts)">
+    <rect x="112" y="112" width="288" height="120" rx="22" fill="#F2C14E" opacity=".32"/>
+    <rect x="88"  y="134" width="336" height="120" rx="22" fill="#F2C14E" opacity=".58"/>
+    <path fill="#F2C14E" d="M86 156H318A16 16 0 0 0 350 156H426A22 22 0 0 1 448 178V334A22 22 0 0 1 426 356H350A16 16 0 0 0 318 356H86A22 22 0 0 1 64 334V178A22 22 0 0 1 86 156Z"/>
+  </g>
 </svg>

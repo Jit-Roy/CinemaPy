@@ -1,23 +1,25 @@
 <div align="center">
 
-# CinemaPy
+<img src="assets/icons/app_icon.png" alt="CinemaPy Logo" width="160" />
 
-<img src="docs/Banner.png" alt="Banner" width="100%">
+<br />
 
-<br>
+<img src="assets/icons/cinemapy_title.svg" alt="CinemaPy" width="248" />
 
-![Python](https://img.shields.io/badge/Python-1f1f1f?style=for-the-badge&logo=python&logoColor=3776AB)
-![PySide6](https://img.shields.io/badge/PySide6-1f1f1f?style=for-the-badge&logo=qt&logoColor=41CD52)
-![SQLite](https://img.shields.io/badge/SQLite-1f1f1f?style=for-the-badge&logo=sqlite&logoColor=003B57)
+[![Platform](https://custom-icon-badges.demolab.com/badge/Platform-Windows%2010%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Jit-Roy/The-Stories-I-Carry)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![PySide6](https://img.shields.io/badge/UI-PySide6-41CD52?style=for-the-badge&logo=qt&logoColor=white)](https://doc.qt.io/qtforpython-6/)
+[![TMDB](https://img.shields.io/badge/Metadata-TMDB%20API-01B4E4?style=for-the-badge&logo=themoviedatabase&logoColor=white)](https://www.themoviedb.org/)
+[![CDP](https://img.shields.io/badge/Sniffer-Stdlib%20CDP-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://chromedevtools.github.io/devtools-protocol/)
+[![yt-dlp](https://img.shields.io/badge/Streams-yt--dlp-E62117?style=for-the-badge&logo=youtube&logoColor=white)](https://github.com/yt-dlp/yt-dlp)
+[![FFmpeg](https://img.shields.io/badge/Media-FFmpeg-007808?style=for-the-badge&logo=ffmpeg&logoColor=white)](https://ffmpeg.org/)
+[![PyInstaller](https://img.shields.io/badge/Build-PyInstaller-FFCC00?style=for-the-badge&logo=python&logoColor=black)](https://pyinstaller.org/)
+[![License](https://img.shields.io/badge/License-MIT-222222?style=for-the-badge&logo=opensourceinitiative&logoColor=white)](LICENSE)
+[![GitHub](https://img.shields.io/badge/GitHub-CinemaPy-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Jit-Roy/The-Stories-I-Carry)
 
 </div>
 
----
-
-The ultimate movie tracker for your never-ending watchlist.
-
-Save movies, discover hidden gems, get personalized recommendations, watch, download, and keep all your future movie obsessions in one place.
-
+**CinemaPy** is a Windows desktop movie and TV tracker built with Python and PySide6. Save movies and shows to your synced TMDB Collection and Wishlist, explore curated studios, decades, cast filmographies, and recommendations, analyze watch stats, and download streams directly through native Chrome DevTools sniffing with bundled FFmpeg merging.
 
 ---
 
@@ -73,7 +75,7 @@ Save movies, discover hidden gems, get personalized recommendations, watch, down
 
 ## Running Locally
 
-<span style="color:red">**Note:** *Tested for Windows 11. Not tested for Linux or Mac.*</span>
+<span style="color:red">**Note:** *Tested for Windows 11. Pre-built release installers bundle FFmpeg automatically (`ffmpeg.exe`); when running from source, ensure Google Chrome is installed and [FFmpeg](https://ffmpeg.org/) is on PATH (or in `bin/`).*</span>
 
 To run the application from source, make sure you have Python installed, then follow these steps:
 
@@ -91,29 +93,30 @@ To run the application from source, make sure you have Python installed, then fo
 
 ## Configuration & Data Storage
 
-To run this application, you will need a TMDB API key. There are two ways to set this up:
+CinemaPy uses TMDB both for media discovery and for syncing your personal lists online — no local movie database is required.
 
-### 1. The UI Way (Recommended)
-Simply launch the application, navigate to the **Settings** tab on the left menu, and paste your TMDB API Key into the input box. The app will securely save it for you and instantly apply it.
+### 1. Get Movies & Details (TMDB API Key)
+Launch the application, open the **Settings** tab, and save your TMDB API Key under Step 1. This enables browsing movies, TV series, posters, cast/crew details, and search.
 
-### 2. The Manual Way
-If you prefer setting it up before launching, you can manually create a `.env` file inside the application's global cache directory.
-- **Windows**: `C:\Users\YourUsername\AppData\Local\CinemaPy\.env`
-- **Linux**: `/home/YourUsername/CinemaPy/.env`
-- **Mac**: `/Users/YourUsername/CinemaPy/.env`
+### 2. Save Movies & Sync Lists (TMDB / Google Account)
+Under Step 2 in **Settings**, click **Connect TMDB / Google Account** to approve access in your browser. Once connected, your **Collection** (Favorites), **Wishlist** (Watchlist), and **Analytics** sync directly with your TMDB account.
 
-Add the following line to the file:
-```env
-TMDB_API_KEY=your_api_key_here
+### Local AppData Cache
+All configuration and bounded caches live under `%LOCALAPPDATA%\CinemaPy\`:
+- `settings.json`: TMDB API key, connected account session, theme preference, and download directory.
+- `meta_cache.json`: 7-day TTL metadata cache for movie/TV details, genres, languages, and countries.
+- `images/`: Bounded poster and backdrop image cache (LRU-pruned to stay within ~250 MB / 1,500 files).
+- `chrome_debug_profile/`: Dedicated Chrome DevTools profile used when sniffing streams for downloads.
+
+---
+
+## Building Release & Installer
+
+To bundle the standalone Windows release (`dist/CinemaPy/`, including `ffmpeg.exe`):
+```bash
+pyinstaller CinemaPy.spec --noconfirm
 ```
-*(Note: Creating a `.env` file in the project root folder will be ignored by the application to maintain global synchronization).*
-
-### Where is my movie database?
-Your personal movie collection, watch history, and app configurations are synced globally. You can find your `movies.db` database file inside the same cache directory:
-- **Windows**: `%LOCALAPPDATA%\CinemaPy\movies.db`
-- **Linux/Mac**: `~/CinemaPy/movies.db`
-
-You can easily copy this file to back up your watch history or transfer it to another computer!
+Then compile [`installer/CinemaPy.iss`](installer/CinemaPy.iss) with Inno Setup to produce the Windows installer in `installer/output/`.
 
 ---
 

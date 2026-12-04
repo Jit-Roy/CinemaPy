@@ -1,9 +1,5 @@
 PySide6
-requests
-python-dotenv
-playwright
 yt-dlp
 curl_cffi
 tqdm
-pycryptodome
 pywin32

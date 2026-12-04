@@ -4,10 +4,8 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QThreadPool, QUrl, QRunnable, Signal, QObject, QSize, QTimer, QRectF
 from PySide6.QtGui import QPixmap, QImage, QPainter, QDesktopServices, QColor, QPainterPath, QIcon, QPen
-from ui.movie_card import RoundedImage, ImageLoader, MovieCard
+from ui.movie_card import RoundedImage, ImageLoader, MovieCard, get_cached_pixmap, put_cached_pixmap, get_image_pool
 from ui.components import HorizontalCarousel
-from ui.stream_dialog import StreamSelectionDialog
-from ui.chrome_sniffer import ChromeSnifferDialog
 
 import tmdb_api
 from download_manager import DownloadManager
@@ -74,9 +72,14 @@ class ProfileCard(QWidget):
         dpr = self.devicePixelRatioF()
         target_w = int(120 * dpr)
         target_h = int(180 * dpr)
+        self._profile_cache_info = (url, target_w, target_h, dpr)
+        cached = get_cached_pixmap(url, target_w, target_h)
+        if cached is not None:
+            self.img_label.setPixmap(cached)
+            return
         loader = ImageLoader(url, target_size=(target_w, target_h))
         loader.signals.finished_img.connect(self.on_image_loaded)
-        QThreadPool.globalInstance().start(loader)
+        get_image_pool().start(loader)
 
     def on_image_loaded(self, img):
         if img:
@@ -84,6 +87,9 @@ class ProfileCard(QWidget):
             dpr = self.devicePixelRatioF()
             pixmap = QPixmap.fromImage(img)
             pixmap.setDevicePixelRatio(dpr)
+            info = getattr(self, "_profile_cache_info", None)
+            if info:
+                put_cached_pixmap(info[0], info[1], info[2], pixmap)
             self.img_label.setPixmap(pixmap)
 
 
@@ -533,7 +539,12 @@ class MovieDetailPage(QWidget):
         if not movie_id:
             return
 
+        from ui.components import check_ffmpeg_or_warn
+        if not check_ffmpeg_or_warn(self):
+            return
+
         # Native Chrome Sniffer approach
+        from ui.chrome_sniffer import ChromeSnifferDialog
         dialog = ChromeSnifferDialog(movie_id, self, m_type)
         if dialog.exec():
             selection = dialog.get_selection()
@@ -596,32 +607,31 @@ class MovieDetailPage(QWidget):
         def _start_images():
             if movie_data.get("backdrop_path"):
                 bd_url = movie_data["backdrop_path"]
-                cached_bd = ImageLoader.check_mem_cache(bd_url)
-                if cached_bd:
-                    self.on_backdrop_loaded(cached_bd)
+                bd_cache_key = f"raw:{bd_url}"
+                cached_bd = get_cached_pixmap(bd_cache_key, 0, 0)
+                if cached_bd is not None:
+                    self.backdrop_container.setPixmap(cached_bd)
                 else:
-                    bd_loader = ImageLoader(bd_url)
-                    bd_loader.signals.finished.connect(self.on_backdrop_loaded)
-                    QThreadPool.globalInstance().start(bd_loader)
+                    bd_loader = ImageLoader(bd_url, target_size=(0, 0))
+                    bd_loader.signals.finished_img.connect(
+                        lambda img, mid=movie_id, ck=bd_cache_key: self.on_backdrop_loaded(img, mid, ck)
+                    )
+                    get_image_pool().start(bd_loader)
 
             if movie_data.get("poster_path"):
                 dpr = self.devicePixelRatioF()
                 poster_url = movie_data["poster_path"]
                 target_size = (int(160 * dpr), int(240 * dpr))
-                cached_poster = ImageLoader.check_mem_cache(poster_url)
-                
-                if cached_poster:
-                    from PySide6.QtGui import QImage
-                    img = QImage()
-                    if img.loadFromData(cached_poster):
-                        scaled_img = img.scaled(target_size[0], target_size[1], Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                        self.on_poster_loaded(scaled_img)
-                    else:
-                        self.on_poster_loaded(None)
+                cached_poster = get_cached_pixmap(poster_url, target_size[0], target_size[1])
+                if cached_poster is not None:
+                    self.poster_label.setPixmap(cached_poster)
                 else:
                     poster_loader = ImageLoader(poster_url, target_size=target_size)
-                    poster_loader.signals.finished_img.connect(self.on_poster_loaded)
-                    QThreadPool.globalInstance().start(poster_loader)
+                    poster_loader.signals.finished_img.connect(
+                        lambda img, mid=movie_id, u=poster_url, tw=target_size[0], th=target_size[1], d=dpr:
+                            self.on_poster_loaded(img, mid, u, tw, th, d)
+                    )
+                    get_image_pool().start(poster_loader)
 
         # ── Smart Cache Check ─────────────────────────────────────────
         media_type = movie_data.get("media_type", "movie")
@@ -840,6 +850,11 @@ class MovieDetailPage(QWidget):
     # Button state
     # ------------------------------------------------------------------
     def update_buttons(self):
+        import tmdb_api
+        connected = tmdb_api.is_account_connected()
+        self.btn_watched.setVisible(connected)
+        self.btn_later.setVisible(connected)
+
         status = self.movie_data.get("status") if self.movie_data else None
 
         from ui.theme_manager import ThemeManager
@@ -933,6 +948,7 @@ class MovieDetailPage(QWidget):
     def _on_probe_finished(self, tmdb_id, results, error_msg):
         if self.movie_data and str(self.movie_data.get("id")) == str(tmdb_id):
             if not error_msg and results:
+                from ui.stream_dialog import StreamSelectionDialog
                 dialog = StreamSelectionDialog(results, self)
                 if dialog.exec() == QDialog.Accepted:
                     sel = dialog.get_selection()
@@ -971,16 +987,25 @@ class MovieDetailPage(QWidget):
     # ------------------------------------------------------------------
     # Image callbacks
     # ------------------------------------------------------------------
-    def on_backdrop_loaded(self, image_data):
-        if image_data:
-            img = QImage()
-            if img.loadFromData(image_data):
-                self.backdrop_container.setPixmap(QPixmap.fromImage(img))
+    def on_backdrop_loaded(self, img, expected_id=None, cache_key=None):
+        if img and not img.isNull():
+            pix = QPixmap.fromImage(img)
+            if cache_key:
+                put_cached_pixmap(cache_key, 0, 0, pix)
+            if expected_id is not None and getattr(self, "_pending_movie_id", None) != expected_id:
+                return
+            self.backdrop_container.setPixmap(pix)
 
-    def on_poster_loaded(self, img):
+    def on_poster_loaded(self, img, expected_id=None, url=None, target_w=0, target_h=0, dpr=1.0):
         if img:
             from PySide6.QtGui import QPixmap
             try:
-                self.poster_label.setPixmap(QPixmap.fromImage(img))
+                pix = QPixmap.fromImage(img)
+                pix.setDevicePixelRatio(dpr)
+                if url and target_w and target_h:
+                    put_cached_pixmap(url, target_w, target_h, pix)
+                if expected_id is not None and getattr(self, "_pending_movie_id", None) != expected_id:
+                    return
+                self.poster_label.setPixmap(pix)
             except Exception as e:
                 print(f"Exception setting poster pixmap: {e}")

@@ -2,9 +2,58 @@ from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushBu
 from PySide6.QtGui import QPixmap, QImage, QPainter, QPainterPath
 from PySide6.QtCore import Qt, QUrl, QRunnable, QThreadPool, Signal, QObject, QEvent
 from PySide6.QtGui import QStandardItemModel, QStandardItem
-import requests
 
-from ui.movie_card import ImageLoader
+from ui.movie_card import ImageLoader, get_cached_pixmap, put_cached_pixmap, get_image_pool
+
+
+def primary_cta_style(
+    primary: str,
+    radius: int = 10,
+    pad_v: int = 8,
+    pad_h: int = 18,
+    font_size: str = "10pt",
+    font_weight: str = "700",
+    margin_v: int = 2,
+    margin_h: int = 2,
+    expand: int = 2,
+) -> str:
+    """Primary button stylesheet: fixed primary fill with subtle size-only hover enlargement."""
+    mv_hover = max(0, margin_v - expand)
+    mh_hover = max(0, margin_h - expand)
+    mv_press = max(0, margin_v - 1)
+    mh_press = max(0, margin_h - 1)
+    return (
+        f"QPushButton, QPushButton:hover, QPushButton:pressed {{ "
+        f"background-color: {primary}; color: #0F172A; "
+        f"border-radius: {radius}px; border: none; "
+        f"font-weight: {font_weight}; font-size: {font_size}; }}"
+        f"QPushButton {{ padding: {pad_v}px {pad_h}px; margin: {margin_v}px {margin_h}px; }}"
+        f"QPushButton:hover {{ padding: {pad_v + expand}px {pad_h + expand}px; "
+        f"margin: {mv_hover}px {mh_hover}px; }}"
+        f"QPushButton:pressed {{ padding: {pad_v + 1}px {pad_h + 1}px; "
+        f"margin: {mv_press}px {mh_press}px; }}"
+    )
+
+
+def create_page_header(title: str, left_widget=None, right_widget=None):
+    """Consistent 40px-tall page header row for Collection, Wishlist, Analytics, Downloads, and Grid."""
+    header_layout = QHBoxLayout()
+    header_layout.setContentsMargins(10, 10, 10, 10)
+    if left_widget is not None:
+        header_layout.addWidget(left_widget)
+
+    title_lbl = QLabel(title)
+    title_lbl.setFixedHeight(40)
+    title_lbl.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+    title_lbl.setStyleSheet(
+        "font-size: 24px; font-weight: bold; color: white; margin-left: 10px; background: transparent;"
+    )
+    header_layout.addWidget(title_lbl)
+    header_layout.addStretch()
+
+    if right_widget is not None:
+        header_layout.addWidget(right_widget)
+    return header_layout, title_lbl
 
 class HorizontalCarousel(QWidget):
     def __init__(self, title, items, card_creator_func, on_view_all=None, custom_header_widget=None):
@@ -87,6 +136,7 @@ class SegmentedToggle(QWidget):
         self.opt1 = option1
         self.opt2 = option2
         self.current = option1
+        self.setFixedHeight(32)
         
         layout = QHBoxLayout(self)
         layout.setContentsMargins(15, 0, 0, 0)
@@ -164,7 +214,7 @@ class HeroBanner(QWidget):
         self.movie = movie
         self.on_status_change = on_status_change
         self.setObjectName("heroBanner")
-        self.setFixedHeight(350)
+        self.setMinimumHeight(360)
         
         layout = QVBoxLayout(self)
         layout.setAlignment(Qt.AlignBottom | Qt.AlignLeft)
@@ -178,30 +228,35 @@ class HeroBanner(QWidget):
         info.setObjectName("heroInfo")
         
         btn_layout = QHBoxLayout()
-        explore_btn = QPushButton("▶ Explore Now")
+        explore_btn = QPushButton("▶ Explore Now", self)
         from ui.theme_manager import ThemeManager
         primary = ThemeManager.get_color("primary")
-        secondary = ThemeManager.THEMES[ThemeManager.get_current_theme_name()].get("secondary", primary)
-        
-        explore_btn.setStyleSheet(f"""
-            QPushButton {{ background-color: {primary}; color: #0F172A; padding: 10px 20px; border-radius: 6px; font-weight: bold; font-size: 14px; }}
-            QPushButton:hover {{ background-color: {secondary}; }}
-        """)
+        explore_btn.setStyleSheet(
+            primary_cta_style(
+                primary,
+                radius=6,
+                pad_v=10,
+                pad_h=20,
+                font_size="14px",
+                font_weight="bold",
+            )
+        )
+        explore_btn.setCursor(Qt.PointingHandCursor)
         explore_btn.clicked.connect(lambda: on_explore(movie))
         
-        self.wishlist_btn = QPushButton()
+        self.wishlist_btn = QPushButton(self)
         self.wishlist_btn.clicked.connect(lambda checked=False: self.on_action_click())
         
         btn_layout.addWidget(explore_btn)
         btn_layout.addWidget(self.wishlist_btn)
         btn_layout.addStretch()
         
-        self.update_buttons()
-        
         layout.addWidget(title)
         layout.addWidget(info)
         layout.addSpacing(10)
         layout.addLayout(btn_layout)
+
+        self.update_buttons()
         
         self.load_backdrop()
 
@@ -215,6 +270,12 @@ class HeroBanner(QWidget):
             self.on_status_change(self.movie, new_status)
 
     def update_buttons(self):
+        import tmdb_api
+        connected = tmdb_api.is_account_connected()
+        self.wishlist_btn.setVisible(connected)
+        if not connected:
+            return
+
         from ui.theme_manager import ThemeManager
         primary = ThemeManager.get_color("primary")
         rgba_base = ThemeManager.THEMES[ThemeManager.get_current_theme_name()]["rgba_base"]
@@ -245,9 +306,9 @@ class HeroBanner(QWidget):
                 
             scaled = self._scaled_pixmap
             
-            # Center the image to crop evenly
-            x = (scaled.width() - self.width()) // 2
-            y = (scaled.height() - self.height()) // 2
+            # Center horizontally and bias vertical crop toward the top so faces/heads stay framed
+            x = max(0, (scaled.width() - self.width()) // 2)
+            y = int(max(0, scaled.height() - self.height()) * 0.15)
             
             painter.drawPixmap(0, 0, self.width(), self.height(), scaled, x, y, self.width(), self.height())
             
@@ -261,20 +322,27 @@ class HeroBanner(QWidget):
         if not url:
             return
             
-        # Let ImageLoader handle both memory and disk caches asynchronously in the background.
-        from ui.movie_card import ImageLoader
+        cache_key = f"raw:{url}"
+        self._bd_cache_key = cache_key
+        cached_pix = get_cached_pixmap(cache_key, 0, 0)
+        if cached_pix is not None:
+            self._bg_pixmap = cached_pix
+            self.update()
+            return
+
+        loader = ImageLoader(url, target_size=(0, 0))
+        loader.signals.finished_img.connect(self.on_image_loaded)
+        get_image_pool().start(loader)
             
-        loader = ImageLoader(url)
-        loader.signals.finished.connect(self.on_image_loaded)
-        QThreadPool.globalInstance().start(loader)
-            
-    def on_image_loaded(self, image_data):
-        from PySide6.QtGui import QImage, QPixmap
-        if image_data:
-            img = QImage()
-            if img.loadFromData(image_data):
-                self._bg_pixmap = QPixmap.fromImage(img)
-                self.update()
+    def on_image_loaded(self, img):
+        from PySide6.QtGui import QPixmap
+        if img and not img.isNull():
+            pix = QPixmap.fromImage(img)
+            cache_key = getattr(self, "_bd_cache_key", None)
+            if cache_key:
+                put_cached_pixmap(cache_key, 0, 0, pix)
+            self._bg_pixmap = pix
+            self.update()
         else:
             if not hasattr(self, "image_retries"):
                 self.image_retries = 3
@@ -284,11 +352,17 @@ class HeroBanner(QWidget):
                 QTimer.singleShot(1000, self.load_backdrop)
 
 class HeroCarousel(QWidget):
+    @staticmethod
+    def _target_height_for_width(width: int) -> int:
+        if width <= 0:
+            return 380
+        return max(360, min(460, int(round(width * 0.37))))
+
     def __init__(self, movies, on_explore, on_status_change=None):
         self.on_status_change = on_status_change  # kept for refresh
         super().__init__()
         self.movies = movies
-        self.setFixedHeight(350)
+        self.setFixedHeight(380)
         self.current_idx = 0
         
         # Inner sliding container
@@ -354,10 +428,14 @@ class HeroCarousel(QWidget):
                 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if not self.movies: return
-        self.inner.resize(self.width() * (len(self.movies) + 1), self.height())
+        if not self.movies:
+            return
+        target_h = self._target_height_for_width(self.width())
+        if target_h != self.height():
+            self.setFixedHeight(target_h)
+        self.inner.resize(self.width() * (len(self.movies) + 1), target_h)
         for slide in self.slides:
-            slide.setFixedSize(self.width(), self.height())
+            slide.setFixedSize(self.width(), target_h)
             
         from PySide6.QtCore import QPropertyAnimation, QPoint
         if self.anim.state() == QPropertyAnimation.State.Running:
@@ -432,8 +510,15 @@ class FlowLayout(QGridLayout):
             width = self.parentWidget().width()
             
         if width <= 0: return
-        
-        columns = max(1, width // 220)
+
+        spacing = max(0, self.spacing())
+        item_w = 160
+        if self._widgets:
+            w0 = self._widgets[0]
+            hint_w = w0.width() or w0.sizeHint().width()
+            if hint_w > 40:
+                item_w = hint_w
+        columns = max(1, (width + spacing) // (item_w + spacing))
         
         # If columns haven't changed, we can just append the new widgets!
         if columns == self._current_columns:
@@ -760,20 +845,19 @@ class DiscoverFilterBar(QWidget):
         self._track_global_state = track_global_state  # False for context-specific grids
 
         # ── Design tokens ─────────────────────────────────────────────────────
+        from ui.theme_manager import ThemeManager
+        primary    = ThemeManager.get_color("primary")
         BASE       = "#141720"   # control resting background
         BASE_HVR   = "#1C2030"   # hovered control
         BASE_OPEN  = "#11141C"   # combo open / active
         BORDER     = "#242D42"   # resting border
         BORDER_HVR = "#374D6B"   # hovered border
-        ACCENT     = "#1AE0A1"   # primary accent / focus ring
-        ACCENT2    = "#0EC8D8"   # gradient second stop
-        ACCENT_DK  = "#13BC89"   # accent pressed / hover
+        ACCENT     = primary     # active theme primary
         TEXT       = "#C4D0E0"   # control primary text
         TEXT_MUTED = "#40506A"   # label "FROM" / "TO"
-        TEXT_SEL   = "#07111E"   # text on accent selection
+        TEXT_SEL   = "#0F172A"   # text on accent selection
         POPUP_BG   = "#0F121A"   # dropdown popup bg
         POPUP_BDR  = "#1E2840"   # dropdown popup border
-        BTN_TEXT   = "#061018"   # discover button text
 
         import os
         svg_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "icons", "down_arrow.svg").replace("\\", "/")
@@ -939,35 +1023,18 @@ class DiscoverFilterBar(QWidget):
         for i in range(9, 0, -1):
             self.rating_combo.addItem(f"{i}+  ★ Stars", float(i))
 
-        # DISCOVER BUTTON — gradient, no border, strong presence
+        # DISCOVER BUTTON — direct theme primary fill, border-only hover feedback
         self.discover_btn = QPushButton("Discover")
-        self.discover_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: qlineargradient(
-                    x1:0, y1:0, x2:1, y2:0,
-                    stop:0 {ACCENT},
-                    stop:1 {ACCENT2}
-                );
-                color: {BTN_TEXT};
-                border-radius: 10px;
-                padding: 8px 18px;
-                font-weight: 700;
-                font-size: 10pt;
-                border: none;
-            }}
-            QPushButton:hover {{
-                background-color: qlineargradient(
-                    x1:0, y1:0, x2:1, y2:0,
-                    stop:0 {ACCENT_DK},
-                    stop:1 #0AB6C4
-                );
-            }}
-            QPushButton:pressed {{
-                background-color: {ACCENT_DK};
-                padding-top: 10px;
-                padding-bottom: 8px;
-            }}
-        """)
+        self.discover_btn.setStyleSheet(
+            primary_cta_style(
+                primary,
+                radius=10,
+                pad_v=8,
+                pad_h=18,
+                font_size="10pt",
+                font_weight="700",
+            )
+        )
         self.discover_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.discover_btn.clicked.connect(self._apply)
 
@@ -1010,6 +1077,15 @@ class DiscoverFilterBar(QWidget):
         main_layout.addLayout(bottom_layout)
         
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.refresh_account_state()
+
+    def refresh_account_state(self) -> bool:
+        import tmdb_api
+        connected = tmdb_api.is_account_connected()
+        self.show_me_combo.setVisible(connected)
+        if not connected:
+            self.show_me_combo.setCurrentIndex(0)
+        return connected
 
     # ── Unchanged logic below ──────────────────────────────────────────────────
 
@@ -1056,7 +1132,8 @@ class DiscoverFilterBar(QWidget):
                   "primary_release_date.lte", "vote_average.gte"]
         self.base_params = {k: v for k, v in params.items() if k not in ui_keys}
 
-        if "show_me" in params:
+        connected = self.refresh_account_state()
+        if connected and "show_me" in params:
             idx = self.show_me_combo.findData(params["show_me"])
             self.show_me_combo.setCurrentIndex(max(0, idx))
         else:
@@ -1117,11 +1194,13 @@ class DiscoverFilterBar(QWidget):
             self.rating_combo.setCurrentIndex(0)
 
     def _apply(self):
+        import tmdb_api
         params = self.base_params.copy()
 
-        show_me = self.show_me_combo.currentData()
-        if show_me:
-            params["show_me"] = show_me
+        if tmdb_api.is_account_connected():
+            show_me = self.show_me_combo.currentData()
+            if show_me:
+                params["show_me"] = show_me
 
         genres_selected = self.genre_combo.currentDataList()
         if genres_selected:
@@ -1170,3 +1249,24 @@ class DiscoverFilterBar(QWidget):
                     params.pop("query", None)
 
         self.signals.filters_applied.emit(params)
+
+
+def find_ffmpeg() -> str | None:
+    """Return path to the ffmpeg executable bundled with CinemaPy or on PATH."""
+    import config_store
+    return config_store.find_ffmpeg()
+
+
+def check_ffmpeg_or_warn(parent_widget=None) -> bool:
+    """Verify ffmpeg is available before opening the download stream sniffer."""
+    if find_ffmpeg() is not None:
+        return True
+    from PySide6.QtWidgets import QMessageBox
+    QMessageBox.warning(
+        parent_widget,
+        "FFmpeg Not Found",
+        "FFmpeg is required to merge and save downloaded streams, but it was not found on your PATH "
+        "or next to the application.\n\n"
+        "Please install FFmpeg and add it to your system PATH (or place ffmpeg.exe beside CinemaPy.exe), then try again.",
+    )
+    return False

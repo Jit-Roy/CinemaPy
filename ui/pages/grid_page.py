@@ -2,6 +2,7 @@ from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QL
 from PySide6.QtCore import Qt, QTimer, QRunnable, QThreadPool, Signal, QObject
 from ui.movie_card import MovieCard
 from ui.components import FlowLayout, ResizableScrollArea
+from ui.movie_grid_view import VirtualizedCardGrid
 
 class _GridFetchWorkerSignals(QObject):
     finished = Signal(list)
@@ -31,8 +32,6 @@ class GridPage(QWidget):
         self.layout.setContentsMargins(0, 0, 0, 0)
         
         # Header with back button
-        header_layout = QHBoxLayout()
-        header_layout.setContentsMargins(10, 10, 10, 10)
         back_btn = QPushButton("←")
         back_btn.setFixedSize(40, 40)
         back_btn.setCursor(Qt.PointingHandCursor)
@@ -43,13 +42,9 @@ class GridPage(QWidget):
             QPushButton:hover {{ color: {primary}; }}
         """)
         back_btn.clicked.connect(self.go_back)
-        header_layout.addWidget(back_btn)
-        
-        self.title_label = QLabel()
-        self.title_label.setStyleSheet("font-size: 24px; font-weight: bold; color: white; margin-left: 10px;")
-        header_layout.addWidget(self.title_label)
-        header_layout.addStretch()
-        
+
+        from ui.components import create_page_header, primary_cta_style
+        header_layout, self.title_label = create_page_header("", left_widget=back_btn)
         self.layout.addLayout(header_layout)
         
         # ── Filter bar slot ──────────────────────────────────────────────────────
@@ -68,23 +63,40 @@ class GridPage(QWidget):
         self.flow_container.setLayout(self.flow_layout)
         self.content_layout.addWidget(self.flow_container)
         
-        self.load_more_btn = QPushButton("Load More")
-        from ui.theme_manager import ThemeManager
-        primary = ThemeManager.get_color("primary")
-        primary_light = ThemeManager.lighten_hex(primary, 0.2)
-        self.load_more_btn.setStyleSheet(f"""
-            QPushButton {{ background-color: {primary}; color: #0F172A; padding: 10px 30px; border-radius: 15px; font-weight: bold; font-size: 16px; margin: 20px 0px; }}
-            QPushButton:hover {{ background-color: {primary_light}; }}
-        """)
-        self.load_more_btn.setCursor(Qt.PointingHandCursor)
-        self.load_more_btn.clicked.connect(self.load_next_page)
-        self.load_more_btn.hide()
+        def _make_load_more_btn(margin_v: int) -> QPushButton:
+            btn = QPushButton("Load More")
+            btn.setStyleSheet(
+                primary_cta_style(
+                    primary,
+                    radius=15,
+                    pad_v=10,
+                    pad_h=30,
+                    font_size="16px",
+                    font_weight="bold",
+                    margin_v=margin_v,
+                )
+            )
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(self.load_next_page)
+            btn.hide()
+            return btn
+
+        self.load_more_btn = _make_load_more_btn(20)
         self.content_layout.addWidget(self.load_more_btn, 0, Qt.AlignCenter)
         self.content_layout.addStretch()
         
         self.scroll = ResizableScrollArea(self.flow_layout)
         self.scroll.setWidget(self.content_widget)
         self.layout.addWidget(self.scroll)
+
+        self.virtual_grid = VirtualizedCardGrid(self.change_status, self.on_click)
+        self.virtual_grid.hide()
+        self.layout.addWidget(self.virtual_grid)
+
+        self.virtual_load_more_btn = _make_load_more_btn(10)
+        self.layout.addWidget(self.virtual_load_more_btn, 0, Qt.AlignCenter)
+
+        self._use_virtual = True
         
         self.current_page = 1
         self.fetch_func = None
@@ -126,7 +138,11 @@ class GridPage(QWidget):
 
     def clear_grid(self):
         self.flow_layout.clear()
-                
+        self.virtual_grid.clear_items()
+
+    def _active_load_more_btn(self):
+        return self.virtual_load_more_btn if getattr(self, "_use_virtual", False) else self.load_more_btn
+
     def load_grid(self, title, fetch_func, initial_params=None, card_renderer=None, show_filter_bar=True, media_type="movie"):
         self.current_title = title
         self.initial_params = initial_params
@@ -140,11 +156,22 @@ class GridPage(QWidget):
         self._original_fetch_func = fetch_func  # ── Save original source of truth
         self._current_show_me = None             # ── No filter initially
         self.card_renderer = card_renderer
-        self.load_more_btn.show()
-        
+        self._use_virtual = card_renderer is None
+
+        if self._use_virtual:
+            self.scroll.hide()
+            self.load_more_btn.hide()
+            self.virtual_grid.show()
+            self.virtual_load_more_btn.show()
+        else:
+            self.virtual_grid.hide()
+            self.virtual_load_more_btn.hide()
+            self.scroll.show()
+            self.load_more_btn.show()
+
         # Create a fresh, isolated filter bar for this grid context
         self._replace_filter_bar(show_filter_bar, initial_params)
-            
+
         self.load_next_page()
         
     def apply_new_filters(self, params):
@@ -159,7 +186,10 @@ class GridPage(QWidget):
            The underlying API doesn't support generic discover params, so only wrap
            _original_fetch_func with a stateful show_me filter.
         """
+        import tmdb_api
         show_me = params.get("show_me")
+        if show_me in ("unseen", "unseen_unwishlisted") and not tmdb_api.is_account_connected():
+            show_me = None
         self._current_show_me = show_me
 
         if self.initial_params is not None:
@@ -179,7 +209,7 @@ class GridPage(QWidget):
             # ── Mixed-Media Grid (Local Filtering Engine) ───────────────────
             original = self._original_fetch_func
             
-            show_me = params.get("show_me", "all")
+            show_me = show_me or "all"
             with_genres = params.get("with_genres", "")
             genre_set = {int(x) for x in with_genres.split(",") if x.isdigit()} if with_genres else set()
             without_genres = params.get("without_genres", "")
@@ -393,27 +423,44 @@ class GridPage(QWidget):
         self.clear_grid()
         self.seen_movie_ids = set()
         self.current_page = 1
-        self.load_more_btn.show()
+        self._active_load_more_btn().show()
         self.load_next_page()
-        
+
     def load_next_page(self):
         if not self.fetch_func: return
-        self.load_more_btn.setText("Loading...")
-        self.load_more_btn.setEnabled(False)
-        
+        btn = self._active_load_more_btn()
+        btn.setText("Loading...")
+        btn.setEnabled(False)
+
         worker = _GridFetchWorker(self.fetch_func, self.current_page)
         worker.signals.finished.connect(self._on_page_loaded)
         QThreadPool.globalInstance().start(worker)
 
     def _on_page_loaded(self, movies):
-        self.load_more_btn.setText("Load More")
-        self.load_more_btn.setEnabled(True)
-        
+        btn = self._active_load_more_btn()
+        btn.setText("Load More")
+        btn.setEnabled(True)
+
         if not movies:
-            self.load_more_btn.hide()
+            btn.hide()
             return
-            
+
         self._last_batch_size = len(movies)
+        if getattr(self, "_use_virtual", False):
+            new_items = []
+            for movie in movies:
+                movie_id = movie.get("id")
+                if movie_id in getattr(self, "seen_movie_ids", set()):
+                    continue
+                if hasattr(self, "seen_movie_ids"):
+                    self.seen_movie_ids.add(movie_id)
+                new_items.append({"kind": "movie", "data": movie})
+            self.virtual_grid.append_items(new_items)
+            self.current_page += 1
+            if self._last_batch_size < 20:
+                btn.hide()
+            return
+
         self._pending_grid_items = movies
         self._render_chunk()
         
@@ -450,10 +497,14 @@ class GridPage(QWidget):
         # Update UI of all MovieCards in the grid to reflect fresh DB status
         import tmdb_api
         from ui.movie_card import MovieCard
-        
+
         # We need to fetch the latest db status
         db_cache = tmdb_api._get_db_status_map()
-        
+
+        if getattr(self, "_use_virtual", False):
+            self.virtual_grid.refresh_status(db_cache)
+            return
+
         # Iterate over widgets in flow_layout
         for i in range(self.flow_layout.count()):
             item = self.flow_layout.itemAt(i)

@@ -3,8 +3,6 @@ import asyncio
 import json
 from urllib.parse import urljoin, urlparse
 
-from curl_cffi import requests as cffi_requests
-
 # ── Universal Quality Spec Table ────────────────────────────────────────────
 
 QUALITY_SPECS = [
@@ -129,6 +127,7 @@ def _fetch_sync(url: str, referer: str, cookies: dict = None) -> str | None:
     Bypasses Cloudflare and CDN token validation that blocks standard clients.
     """
     try:
+        from curl_cffi import requests as cffi_requests
         response = cffi_requests.get(
             url,
             headers={
@@ -205,7 +204,7 @@ async def maximize_hls(m3u8_urls: list[str], referer: str, cookies: list = None)
     if not m3u8_urls:
         return None
     
-    # Convert Playwright cookie list to a simple dict for curl_cffi
+    # Convert browser cookie list to a simple dict for curl_cffi
     cookie_jar = {c['name']: c['value'] for c in (cookies or [])}
     if cookie_jar:
         print(f"  [QM] Using {len(cookie_jar)} session cookies for manifest fetches.")

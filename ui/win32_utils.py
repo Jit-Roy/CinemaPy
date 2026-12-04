@@ -6,10 +6,6 @@ from ctypes import wintypes
 if sys.platform != "win32":
     raise RuntimeError("taskbar_icon_fix is Windows-only.")
 
-import pythoncom
-from win32com.propsys import propsys
-from win32com.shell import shell, shellcon
-
 # --------------------------------------------------------------------------
 # Win32 constants (winuser.h) -- not all exposed by ctypes.wintypes
 # --------------------------------------------------------------------------
@@ -57,6 +53,39 @@ user32.SetWindowPos.argtypes = [
 # FIX 3: title bar icon -- purely local, deterministic, no race
 # --------------------------------------------------------------------------
 _transparent_hicon = None
+_big_hicon = None
+
+
+def apply_big_taskbar_icon(hwnd: int, icon_path: str) -> None:
+    """Bind the full 256px HICON onto HWND ICON_BIG so Windows 11 taskbar stays sharp and full-size."""
+    global _big_hicon
+    if not icon_path or not os.path.exists(icon_path):
+        return
+    try:
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        hicon = user32.LoadImageW(None, icon_path, IMAGE_ICON, 256, 256, LR_LOADFROMFILE)
+        if hicon:
+            if _big_hicon and _big_hicon != hicon:
+                try:
+                    user32.DestroyIcon(_big_hicon)
+                except Exception:
+                    pass
+            _big_hicon = hicon
+            user32.SetClassLongPtrW(hwnd, GCLP_HICON, _big_hicon)
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, _big_hicon)
+    except Exception as exc:
+        print(f"[taskbar_icon_fix] apply_big_taskbar_icon skipped: {exc}")
+
 
 def hide_titlebar_icon(hwnd: int) -> None:
     """
@@ -97,6 +126,9 @@ def apply_taskbar_identity(
 
     icon_path: real filesystem path to a .ico file (not a Qt resource path).
     """
+    import pythoncom
+    from win32com.propsys import propsys
+
     if relaunch_command is None:
         relaunch_command = f'"{sys.executable}" "{os.path.abspath(sys.argv[0])}"'
     if display_name is None:
@@ -140,6 +172,8 @@ def clear_taskbar_identity(hwnd: int) -> None:
     closeEvent.
     """
     try:
+        import pythoncom
+        from win32com.propsys import propsys
         store = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
         empty = propsys.PROPVARIANTType(None, pythoncom.VT_EMPTY)
         
@@ -197,6 +231,9 @@ def ensure_taskbar_shortcut(
     )
     os.makedirs(start_menu, exist_ok=True)
     shortcut_path = os.path.join(start_menu, f"{shortcut_name}.lnk")
+    import pythoncom
+    from win32com.propsys import propsys
+    from win32com.shell import shell, shellcon
 
     link = pythoncom.CoCreateInstance(
         shell.CLSID_ShellLink,
@@ -204,6 +241,20 @@ def ensure_taskbar_shortcut(
         pythoncom.CLSCTX_INPROC_SERVER,
         shell.IID_IShellLink,
     )
+    if os.path.exists(shortcut_path):
+        try:
+            pf_read = link.QueryInterface(pythoncom.IID_IPersistFile)
+            pf_read.Load(shortcut_path, 0)
+            existing_ico, existing_idx = link.GetIconLocation()
+            existing_target = link.GetPath(shell.SLGP_RAWPATH)[0]
+            if (
+                os.path.normcase(existing_ico) == os.path.normcase(icon_path)
+                and existing_idx == icon_index
+                and os.path.normcase(existing_target) == os.path.normcase(target)
+            ):
+                return shortcut_path
+        except Exception:
+            pass
     link.SetPath(target)
     link.SetArguments(arguments)
     link.SetIconLocation(icon_path, icon_index)
@@ -253,5 +304,6 @@ def setup_windows_identity(
     apply_taskbar_identity(
         hwnd, aumid, icon_path, icon_index, display_name=display_name
     )
+    apply_big_taskbar_icon(hwnd, icon_path)
     hide_titlebar_icon(hwnd)
     return hwnd

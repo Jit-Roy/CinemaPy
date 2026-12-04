@@ -2,13 +2,13 @@ import os
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
     QScrollArea, QFrame, QProgressBar, QPushButton,
-    QSizePolicy
+    QSizePolicy, QStackedWidget
 )
 from PySide6.QtCore import Qt, QSize, QThreadPool
 from PySide6.QtGui import QPixmap, QIcon, QImage
 
 from download_manager import DownloadManager
-from ui.movie_card import ImageLoader
+from ui.movie_card import ImageLoader, get_cached_pixmap, put_cached_pixmap, get_image_pool
 
 class CircularProgressPoster(QWidget):
     def __init__(self, parent=None):
@@ -270,20 +270,14 @@ class DownloadItemWidget(QFrame):
         dpr = self.devicePixelRatioF()
         target_w = int(80 * dpr)
         target_h = int(120 * dpr)
-        
-        cached_img = ImageLoader.check_mem_cache(url)
-        if cached_img:
-            from PySide6.QtGui import QImage
-            img = QImage()
-            if img.loadFromData(cached_img):
-                scaled_img = img.scaled(target_w, target_h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                self._apply_image(scaled_img)
-            else:
-                self._apply_image(None)
-        else:
-            loader = ImageLoader(url, target_size=(target_w, target_h))
-            loader.signals.finished_img.connect(self._apply_image)
-            QThreadPool.globalInstance().start(loader)
+        self._poster_cache_info = (url, target_w, target_h)
+        cached_pix = get_cached_pixmap(url, target_w, target_h)
+        if cached_pix is not None:
+            self.poster_label.setPixmap(cached_pix)
+            return
+        loader = ImageLoader(url, target_size=(target_w, target_h))
+        loader.signals.finished_img.connect(self._apply_image)
+        get_image_pool().start(loader)
 
     def _apply_image(self, img):
         if not img: return
@@ -291,6 +285,9 @@ class DownloadItemWidget(QFrame):
         dpr = self.devicePixelRatioF()
         pixmap = QPixmap.fromImage(img)
         pixmap.setDevicePixelRatio(dpr)
+        info = getattr(self, "_poster_cache_info", None)
+        if info:
+            put_cached_pixmap(info[0], info[1], info[2], pixmap)
         self.poster_label.setPixmap(pixmap)
 
     def on_image_loaded(self, image_data):
@@ -351,13 +348,13 @@ class DownloadsPage(QWidget):
         
     def init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(40, 40, 40, 40)
-        layout.setSpacing(20)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
         
         # Header
-        header = QLabel("Downloads")
-        header.setStyleSheet("color: white; font-size: 32px; font-weight: bold;")
-        layout.addWidget(header)
+        from ui.components import create_page_header
+        header_layout, _ = create_page_header("Downloads")
+        layout.addLayout(header_layout)
         
         # Scroll Area
         self.scroll_area = QScrollArea()
@@ -393,18 +390,22 @@ class DownloadsPage(QWidget):
         self.scroll_content = QWidget()
         self.scroll_content.setStyleSheet("background: transparent;")
         self.scroll_layout = QVBoxLayout(self.scroll_content)
-        self.scroll_layout.setContentsMargins(0, 0, 10, 0) # Right margin for scrollbar
+        self.scroll_layout.setContentsMargins(20, 10, 20, 20)
         self.scroll_layout.setSpacing(15)
         self.scroll_layout.setAlignment(Qt.AlignTop)
         
         self.empty_label = QLabel("No active or past downloads.")
-        self.empty_label.setStyleSheet("color: #666; font-size: 16px;")
+        self.empty_label.setStyleSheet("color: #A0AEC0; font-size: 16px; font-weight: 500; margin: 20px; background: transparent;")
         self.empty_label.setAlignment(Qt.AlignCenter)
-        self.scroll_layout.addWidget(self.empty_label)
-        
+
         self.scroll_area.setWidget(self.scroll_content)
-        layout.addWidget(self.scroll_area)
-        
+
+        self.body_stack = QStackedWidget()
+        self.body_stack.addWidget(self.empty_label)
+        self.body_stack.addWidget(self.scroll_area)
+        self.body_stack.setCurrentIndex(0)
+        layout.addWidget(self.body_stack, 1)
+
         self.populate_existing_downloads()
 
     def populate_existing_downloads(self):
@@ -420,7 +421,7 @@ class DownloadsPage(QWidget):
         self.manager.download_removed.connect(self.on_download_removed)
         
     def on_download_started(self, tmdb_id, dl_info):
-        self.empty_label.hide()
+        self.body_stack.setCurrentIndex(1)
         if tmdb_id not in self.items:
             item = DownloadItemWidget(tmdb_id, dl_info.get("movie_data", {}))
             self.items[tmdb_id] = item
@@ -446,4 +447,4 @@ class DownloadsPage(QWidget):
             item.hide()
             item.deleteLater()
             if not self.items:
-                self.empty_label.show()
+                self.body_stack.setCurrentIndex(0)

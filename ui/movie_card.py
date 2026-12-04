@@ -1,9 +1,9 @@
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QPushButton, QHBoxLayout, QFrame
 from PySide6.QtGui import QPixmap, QImage, QPainter, QPainterPath, QColor, QIcon
 from PySide6.QtCore import Qt, QUrl, QRunnable, QThreadPool, Signal, QObject
-import requests
 import hashlib
 import os
+import net_client
 
 # ---------------------------------------------------------------------------
 # Disk-persistent image cache with in-memory LRU layer
@@ -11,15 +11,30 @@ import os
 _CACHE_DIR = os.path.join(os.getenv('LOCALAPPDATA', os.path.expanduser('~')), 'CinemaPy', 'images')
 os.makedirs(_CACHE_DIR, exist_ok=True)
 
+_DISK_CACHE_MAX_BYTES = 250 * 1024 * 1024   # 250 MB cap
+_DISK_CACHE_MAX_FILES = 1500
 _MEM_CACHE_MAX = 300            # max number of images kept in RAM
 _mem_cache: dict[str, bytes] = {}   # url -> raw bytes (insertion-ordered in Python 3.7+)
+_PIXMAP_CACHE_MAX = 400
+_pixmap_cache: dict[tuple, QPixmap] = {}  # (url, target_w, target_h) -> scaled QPixmap
+_tv_badge_pixmap: QPixmap | None = None
+_btn_style_cache: dict[tuple, str] = {}
 import threading
+import time
 _cache_lock = threading.Lock()
 _loader_lock = threading.Lock()
+_prune_lock = threading.Lock()
 ACTIVE_LOADERS = set()
+_image_pool: QThreadPool | None = None
 
-# Global session for connection pooling when fetching images
-_image_session = requests.Session()
+
+def get_image_pool() -> QThreadPool:
+    """Dedicated bounded thread pool so image I/O never starves TMDB API calls."""
+    global _image_pool
+    if _image_pool is None:
+        _image_pool = QThreadPool()
+        _image_pool.setMaxThreadCount(10)
+    return _image_pool
 
 class _GlobalCleanupSignals(QObject):
     cleanup = Signal(object)
@@ -63,8 +78,14 @@ def _get_cached_image(url: str) -> bytes | None:
     path = _url_to_cache_path(url)
     if os.path.exists(path):
         try:
+            st = os.stat(path)
             with open(path, "rb") as f:
                 data = f.read()
+            if time.time() - st.st_mtime > 3600:
+                try:
+                    os.utime(path, None)
+                except OSError:
+                    pass
             _mem_put(url, data)
             return data
         except OSError:
@@ -81,19 +102,132 @@ def _save_to_disk(url: str, data: bytes):
         pass
 
 
+def prune_disk_cache(max_bytes: int = _DISK_CACHE_MAX_BYTES, max_files: int = _DISK_CACHE_MAX_FILES) -> int:
+    """Evict oldest cached image files on disk when count or size exceeds caps."""
+    if not _prune_lock.acquire(blocking=False):
+        return 0
+    removed = 0
+    try:
+        if not os.path.isdir(_CACHE_DIR):
+            return 0
+        entries = []
+        total_bytes = 0
+        with os.scandir(_CACHE_DIR) as it:
+            for entry in it:
+                if not entry.is_file():
+                    continue
+                try:
+                    st = entry.stat()
+                    entries.append((st.st_mtime, st.st_size, entry.path))
+                    total_bytes += st.st_size
+                except OSError:
+                    continue
+
+        total_files = len(entries)
+        if total_files <= max_files and total_bytes <= max_bytes:
+            return 0
+
+        entries.sort(key=lambda x: x[0])  # oldest mtime first
+        for _, size, path in entries:
+            if total_files <= max_files and total_bytes <= max_bytes:
+                break
+            try:
+                os.remove(path)
+                total_files -= 1
+                total_bytes -= size
+                removed += 1
+            except OSError:
+                pass
+        return removed
+    finally:
+        _prune_lock.release()
+
+
+def normalize_image_url(url: str | None) -> str | None:
+    if url and url.startswith("/"):
+        return f"https://image.tmdb.org/t/p/w500{url}"
+    return url
+
+
+def get_cached_pixmap(url: str | None, target_w: int, target_h: int) -> QPixmap | None:
+    norm = normalize_image_url(url)
+    if not norm:
+        return None
+    key = (norm, target_w, target_h)
+    pix = _pixmap_cache.pop(key, None)
+    if pix is not None:
+        _pixmap_cache[key] = pix
+    return pix
+
+
+def put_cached_pixmap(url: str | None, target_w: int, target_h: int, pixmap: QPixmap) -> None:
+    norm = normalize_image_url(url)
+    if not norm or pixmap.isNull():
+        return
+    key = (norm, target_w, target_h)
+    if key in _pixmap_cache:
+        _pixmap_cache.pop(key)
+    elif len(_pixmap_cache) >= _PIXMAP_CACHE_MAX:
+        try:
+            _pixmap_cache.pop(next(iter(_pixmap_cache)))
+        except (RuntimeError, StopIteration, KeyError):
+            pass
+    _pixmap_cache[key] = pixmap
+
+
+def get_tv_badge_pixmap() -> QPixmap:
+    global _tv_badge_pixmap
+    if _tv_badge_pixmap is None:
+        _tv_badge_pixmap = QIcon("assets/icons/tv_badge.svg").pixmap(14, 14)
+    return _tv_badge_pixmap
+
+
+def _get_card_btn_style(kind: str, active: bool, theme_name: str, primary: str, rgba_base: str) -> str:
+    key = (kind, active, theme_name)
+    cached = _btn_style_cache.get(key)
+    if cached is not None:
+        return cached
+    base_style = "border-radius: 15px; font-weight: bold; font-size: 16px; border: none;"
+    if kind == "watched":
+        if active:
+            style = (
+                f"QPushButton {{ {base_style} background-color: rgba({rgba_base}, 0.4); color: {primary}; }}"
+                f"QPushButton:hover {{ background-color: rgba({rgba_base}, 0.6); color: white; }}"
+            )
+        else:
+            style = (
+                f"QPushButton {{ {base_style} background-color: rgba(255, 255, 255, 0.1); color: #FFFFFF; }}"
+                f"QPushButton:hover {{ background-color: rgba(255, 255, 255, 0.2); }}"
+            )
+    else:
+        if active:
+            style = (
+                f"QPushButton {{ {base_style} font-size: 20px; background-color: rgba({rgba_base}, 0.4); color: {primary}; padding-bottom: 2px; }}"
+                f"QPushButton:hover {{ background-color: rgba({rgba_base}, 0.6); color: white; }}"
+            )
+        else:
+            style = (
+                f"QPushButton {{ {base_style} font-size: 20px; background-color: rgba(255, 255, 255, 0.1); color: #FFFFFF; padding-bottom: 2px; }}"
+                f"QPushButton:hover {{ background-color: rgba(255, 255, 255, 0.2); }}"
+            )
+    _btn_style_cache[key] = style
+    return style
+
+
 class ImageLoaderSignals(QObject):
     finished = Signal(bytes)
     finished_img = Signal(QImage)  # Must be QImage to ensure safe cross-thread copying
 
 
 class ImageLoader(QRunnable):
-    def __init__(self, url: str, target_size: tuple = None):
+    def __init__(self, url: str, target_size: tuple = None, logo_compose_spec: tuple = None):
         super().__init__()
         self.url = url
         if self.url and self.url.startswith("/"):
             self.url = f"https://image.tmdb.org/t/p/w500{self.url}"
 
         self.target_size = target_size
+        self.logo_compose_spec = logo_compose_spec
         self.signals = ImageLoaderSignals()
         with _loader_lock:
             ACTIVE_LOADERS.add(self)
@@ -120,11 +254,25 @@ class ImageLoader(QRunnable):
                 data = cached
             else:
                 headers = {"User-Agent": "WorldsIveWatched/1.0"}
-                r = _image_session.get(self.url, headers=headers, timeout=10)
-                if r.status_code == 200:
-                    data = r.content
-                    _mem_put(self.url, data)
-                    _save_to_disk(self.url, data)
+                for attempt in range(3):
+                    try:
+                        status_code, content, retry_after = net_client.request_bytes_ex(
+                            "GET", self.url, headers=headers, timeout=10
+                        )
+                        if status_code == 200 and content:
+                            data = content
+                            _mem_put(self.url, data)
+                            _save_to_disk(self.url, data)
+                            break
+                        if status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                            time.sleep(net_client.compute_retry_delay(attempt, retry_after, base=0.5, cap=6.0))
+                            continue
+                        break
+                    except net_client.RequestConnectionError:
+                        if attempt < 2:
+                            time.sleep(net_client.compute_retry_delay(attempt, base=0.5, cap=6.0))
+                            continue
+                        break
 
             if not data:
                 try:
@@ -134,17 +282,44 @@ class ImageLoader(QRunnable):
                     pass
                 return
 
-            if self.target_size:
+            if self.logo_compose_spec is not None:
+                from PySide6.QtGui import QImage, QPainter
+                from PySide6.QtCore import Qt
+                img = QImage()
+                if img.loadFromData(data):
+                    canvas_w, canvas_h, box_w, box_h, y_offset = self.logo_compose_spec
+                    scaled_logo = img.scaled(box_w, box_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    final_img = QImage(canvas_w, canvas_h, QImage.Format_ARGB32_Premultiplied)
+                    final_img.fill(Qt.transparent)
+                    painter = QPainter(final_img)
+                    painter.setRenderHint(QPainter.SmoothPixmapTransform)
+                    x = (canvas_w - scaled_logo.width()) // 2
+                    y = ((canvas_h - scaled_logo.height()) // 2) + y_offset
+                    painter.drawImage(x, y, scaled_logo)
+                    painter.end()
+                    try:
+                        self.signals.finished_img.emit(final_img)
+                    except RuntimeError:
+                        pass
+                else:
+                    try:
+                        self.signals.finished_img.emit(None)
+                    except RuntimeError:
+                        pass
+            elif self.target_size is not None:
                 from PySide6.QtGui import QImage
                 from PySide6.QtCore import Qt
                 img = QImage()
                 if img.loadFromData(data):
-                    scaled_img = img.scaled(
-                        self.target_size[0], self.target_size[1],
-                        Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
-                    )
+                    if self.target_size == (0, 0):
+                        result_img = img
+                    else:
+                        result_img = img.scaled(
+                            self.target_size[0], self.target_size[1],
+                            Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+                        )
                     try:
-                        self.signals.finished_img.emit(scaled_img)
+                        self.signals.finished_img.emit(result_img)
                     except RuntimeError:
                         pass
                 else:
@@ -283,8 +458,7 @@ class MovieCard(QWidget):
         # Add TV badge
         if self.movie_data.get("media_type") == "tv":
             tv_badge = QLabel(self.poster_container)
-            icon = QIcon("assets/icons/tv_badge.svg")
-            tv_badge.setPixmap(icon.pixmap(14, 14))
+            tv_badge.setPixmap(get_tv_badge_pixmap())
             tv_badge.setAlignment(Qt.AlignCenter)
             tv_badge.setStyleSheet("background-color: transparent;")
             tv_badge.setFixedSize(24, 24)
@@ -321,38 +495,28 @@ class MovieCard(QWidget):
             self.on_status_change(self.movie_data, new_status)
 
     def update_buttons(self):
+        import tmdb_api
+        connected = tmdb_api.is_account_connected()
+        self.btn_watched.setVisible(connected)
+        self.btn_later.setVisible(connected)
+        if not connected:
+            return
+
         from ui.theme_manager import ThemeManager
-        primary = ThemeManager.get_color("primary")
-        rgba_base = ThemeManager.THEMES[ThemeManager.get_current_theme_name()]["rgba_base"]
+        theme_name = ThemeManager.get_current_theme_name()
+        theme = ThemeManager.THEMES[theme_name]
+        primary = theme["primary"]
+        rgba_base = theme["rgba_base"]
 
         status = self.movie_data.get("status")
-        base_style = "border-radius: 15px; font-weight: bold; font-size: 16px; border: none;"
-
-        if status == "watched":
-            self.btn_watched.setText("✓")
-            self.btn_watched.setStyleSheet(f"""
-                QPushButton {{ {base_style} background-color: rgba({rgba_base}, 0.4); color: {primary}; }}
-                QPushButton:hover {{ background-color: rgba({rgba_base}, 0.6); color: white; }}
-            """)
-        else:
-            self.btn_watched.setText("✓")
-            self.btn_watched.setStyleSheet(f"""
-                QPushButton {{ {base_style} background-color: rgba(255, 255, 255, 0.1); color: #FFFFFF; }}
-                QPushButton:hover {{ background-color: rgba(255, 255, 255, 0.2); }}
-            """)
-
-        if status == "watch_later":
-            self.btn_later.setText("+")
-            self.btn_later.setStyleSheet(f"""
-                QPushButton {{ {base_style} font-size: 20px; background-color: rgba({rgba_base}, 0.4); color: {primary}; padding-bottom: 2px; }}
-                QPushButton:hover {{ background-color: rgba({rgba_base}, 0.6); color: white; }}
-            """)
-        else:
-            self.btn_later.setText("+")
-            self.btn_later.setStyleSheet(f"""
-                QPushButton {{ {base_style} font-size: 20px; background-color: rgba(255, 255, 255, 0.1); color: #FFFFFF; padding-bottom: 2px; }}
-                QPushButton:hover {{ background-color: rgba(255, 255, 255, 0.2); }}
-            """)
+        self.btn_watched.setText("✓")
+        self.btn_watched.setStyleSheet(
+            _get_card_btn_style("watched", status == "watched", theme_name, primary, rgba_base)
+        )
+        self.btn_later.setText("+")
+        self.btn_later.setStyleSheet(
+            _get_card_btn_style("later", status == "watch_later", theme_name, primary, rgba_base)
+        )
 
     def enterEvent(self, event):
         self.overlay.show()
@@ -384,35 +548,27 @@ class MovieCard(QWidget):
         dpr = self.devicePixelRatioF()
         target_w = int(160 * dpr)
         target_h = int(240 * dpr)
+        cached = get_cached_pixmap(url, target_w, target_h)
+        if cached is not None:
+            self.poster_label.setPixmap(cached)
+            return
         loader = ImageLoader(url, target_size=(target_w, target_h))
         loader.signals.finished_img.connect(self.on_scaled_image_loaded)
-        QThreadPool.globalInstance().start(loader)
+        get_image_pool().start(loader)
 
     def on_scaled_image_loaded(self, img):
         if img:
+            dpr = self.devicePixelRatioF()
             pixmap = QPixmap.fromImage(img)
-            pixmap.setDevicePixelRatio(self.devicePixelRatioF())
+            pixmap.setDevicePixelRatio(dpr)
+            put_cached_pixmap(
+                self.movie_data.get("poster_path"),
+                int(160 * dpr),
+                int(240 * dpr),
+                pixmap,
+            )
             self.poster_label.setPixmap(pixmap)
         else:
-            self._retry_poster()
-
-    def _apply_image(self, image_data: bytes):
-        if not image_data:
-            return
-        img = QImage()
-        if img.loadFromData(image_data):
-            dpr = self.devicePixelRatioF()
-            target_w = int(160 * dpr)
-            target_h = int(240 * dpr)
-            pixmap = QPixmap.fromImage(img).scaled(
-                target_w, target_h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
-            )
-            pixmap.setDevicePixelRatio(dpr)
-            self.poster_label.setPixmap(pixmap)
-
-    def on_image_loaded(self, image_data):
-        self._apply_image(image_data)
-        if not image_data:
             self._retry_poster()
 
     def _retry_poster(self):
@@ -512,12 +668,12 @@ class SeriesFolderCard(QFrame):
 
     def load_poster(self):
         class Signals(QObject):
-            finished = Signal(bytes)
+            url_ready = Signal(str)
 
         self.signals = Signals()
-        self.signals.finished.connect(self.on_image_loaded)
+        self.signals.url_ready.connect(self._on_poster_url_ready)
 
-        class FullWorker(QRunnable):
+        class LookupWorker(QRunnable):
             def __init__(self, series, media_type, signals):
                 super().__init__()
                 self.series = series
@@ -526,28 +682,36 @@ class SeriesFolderCard(QFrame):
 
             def run(self):
                 import tmdb_api
-                url = tmdb_api.get_collection_poster(self.series, self.media_type)
-                if url:
-                    loader = ImageLoader(url)
-                    loader.signals = self.signals
-                    loader.run()
-                else:
-                    try:
-                        self.signals.finished.emit(b"")
-                    except RuntimeError:
-                        pass
+                url = tmdb_api.get_collection_poster(self.series, self.media_type) or ""
+                try:
+                    self.signals.url_ready.emit(url)
+                except RuntimeError:
+                    pass
 
-        QThreadPool.globalInstance().start(FullWorker(self.series_name, self.media_type, self.signals))
+        self._lookup_worker = LookupWorker(self.series_name, self.media_type, self.signals)
+        QThreadPool.globalInstance().start(self._lookup_worker)
 
-    def on_image_loaded(self, image_data):
-        if image_data:
-            img = QImage()
-            if img.loadFromData(image_data):
-                dpr = self.devicePixelRatioF()
-                target_w = int(160 * dpr)
-                target_h = int(240 * dpr)
-                pixmap = QPixmap.fromImage(img).scaled(
-                    target_w, target_h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
-                )
-                pixmap.setDevicePixelRatio(dpr)
-                self.poster_label.setPixmap(pixmap)
+    def _on_poster_url_ready(self, url: str):
+        if not url:
+            return
+        dpr = self.devicePixelRatioF()
+        target_w = int(160 * dpr)
+        target_h = int(240 * dpr)
+        self._resolved_cache_info = (url, target_w, target_h, dpr)
+        cached = get_cached_pixmap(url, target_w, target_h)
+        if cached is not None:
+            self.poster_label.setPixmap(cached)
+            return
+        loader = ImageLoader(url, target_size=(target_w, target_h))
+        loader.signals.finished_img.connect(self.on_image_loaded)
+        get_image_pool().start(loader)
+
+    def on_image_loaded(self, img):
+        if img and not img.isNull():
+            info = getattr(self, "_resolved_cache_info", None)
+            dpr = info[3] if info else self.devicePixelRatioF()
+            pixmap = QPixmap.fromImage(img)
+            pixmap.setDevicePixelRatio(dpr)
+            if info:
+                put_cached_pixmap(info[0], info[1], info[2], pixmap)
+            self.poster_label.setPixmap(pixmap)

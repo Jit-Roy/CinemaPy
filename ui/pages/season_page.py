@@ -7,8 +7,7 @@ from PySide6.QtCore import Qt, QThreadPool, QRunnable, Signal, QObject, QUrl
 from PySide6.QtGui import QCursor, QDesktopServices
 
 import tmdb_api
-from ui.movie_card import RoundedImage, ImageLoader
-from ui.chrome_sniffer import ChromeSnifferDialog
+from ui.movie_card import RoundedImage, ImageLoader, get_cached_pixmap, put_cached_pixmap, get_image_pool
 from download_manager import DownloadManager
 from ui.theme_manager import ThemeManager
 
@@ -263,26 +262,23 @@ class EpisodeCard(QFrame):
         url = f"https://image.tmdb.org/t/p/w300{path}"
         dpr = self.devicePixelRatioF()
         target_size = (int(self.img_label.width() * dpr), int(self.img_label.height() * dpr))
-        cached_img = ImageLoader.check_mem_cache(url)
-        
-        if cached_img:
-            from PySide6.QtGui import QImage
-            img = QImage()
-            if img.loadFromData(cached_img):
-                scaled_img = img.scaled(target_size[0], target_size[1], Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                self.on_image_loaded(scaled_img)
-            else:
-                self.on_image_loaded(None)
-        else:
-            loader = ImageLoader(url, target_size=target_size)
-            loader.signals.finished_img.connect(self.on_image_loaded)
-            QThreadPool.globalInstance().start(loader)
+        self._thumb_cache_info = (url, target_size[0], target_size[1])
+        cached_pix = get_cached_pixmap(url, target_size[0], target_size[1])
+        if cached_pix is not None:
+            self.img_label.setPixmap(cached_pix)
+            return
+        loader = ImageLoader(url, target_size=target_size)
+        loader.signals.finished_img.connect(self.on_image_loaded)
+        get_image_pool().start(loader)
 
     def on_image_loaded(self, img):
         if img:
             from PySide6.QtGui import QPixmap
             pixmap = QPixmap.fromImage(img)
             pixmap.setDevicePixelRatio(self.devicePixelRatioF())
+            info = getattr(self, "_thumb_cache_info", None)
+            if info:
+                put_cached_pixmap(info[0], info[1], info[2], pixmap)
             self.img_label.setPixmap(pixmap)
 
     def _on_play(self):
@@ -291,8 +287,12 @@ class EpisodeCard(QFrame):
         QDesktopServices.openUrl(QUrl(url))
 
     def _on_download(self):
+        from ui.components import check_ffmpeg_or_warn
+        if not check_ffmpeg_or_warn(self):
+            return
         ep_num = self.episode.get("episode_number", 1)
         ep_id = self.episode.get("id", self.tv_id)
+        from ui.chrome_sniffer import ChromeSnifferDialog
         dialog = ChromeSnifferDialog(self.tv_id, self, "tv", season_number=self.season_number, episode_number=ep_num)
         if dialog.exec():
             selection = dialog.get_selection()

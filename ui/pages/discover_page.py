@@ -2,7 +2,7 @@ from PySide6.QtWidgets import QWidget, QVBoxLayout, QScrollArea, QLabel, QPushBu
 from PySide6.QtCore import Qt, QRunnable, QThreadPool, Signal, QObject
 from PySide6.QtGui import QCursor
 import tmdb_api
-from ui.movie_card import MovieCard
+from ui.movie_card import MovieCard, RoundedImage, ImageLoader, get_cached_pixmap, put_cached_pixmap, get_image_pool
 from ui.components import HorizontalCarousel
 
 POPULAR_STUDIOS = [
@@ -56,7 +56,6 @@ class CategoryCard(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0,0,0,0)
         
-        from ui.movie_card import RoundedImage, ImageLoader
         self.img = RoundedImage()
         self.img.setFixedSize(160, 240)
         
@@ -67,35 +66,44 @@ class CategoryCard(QWidget):
         c = colors[idx % len(colors)]
         
         self.img.setStyleSheet(f"/* NOTHEME */ background-color: {c}; border-radius: 12px;")
+        self._poster_cache_info = None
+        self._logo_cache_info = None
         
         if data.get("poster_path"):
             url = data["poster_path"]
             dpr = self.devicePixelRatioF()
             target_size = (int(160 * dpr), int(240 * dpr))
-            cached_img = ImageLoader.check_mem_cache(url)
-            
-            if cached_img:
-                from PySide6.QtGui import QImage
-                img = QImage()
-                if img.loadFromData(cached_img):
-                    scaled_img = img.scaled(target_size[0], target_size[1], Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                    self._apply_image(scaled_img)
-                else:
-                    self._apply_image(None)
+            self._poster_cache_info = (url, target_size[0], target_size[1], dpr)
+            cached_pix = get_cached_pixmap(url, target_size[0], target_size[1])
+            if cached_pix is not None:
+                self.img.setPixmap(cached_pix)
             else:
                 loader = ImageLoader(url, target_size=target_size)
                 loader.signals.finished_img.connect(self._apply_image)
-                QThreadPool.globalInstance().start(loader)
+                get_image_pool().start(loader)
                 
         elif data.get("logo_path"):
             url = data["logo_path"]
-            cached_logo = ImageLoader.check_mem_cache(url)
-            if cached_logo:
-                self._apply_logo(cached_logo)
+            dpr = self.devicePixelRatioF()
+            target_size = (int(160 * dpr), int(240 * dpr))
+            logo_key = f"logo:{url}"
+            self._logo_cache_info = (logo_key, target_size[0], target_size[1], dpr)
+            cached_logo = get_cached_pixmap(logo_key, target_size[0], target_size[1])
+            if cached_logo is not None:
+                self.img.setPixmap(cached_logo)
             else:
-                loader = ImageLoader(url) # Custom logic for logo scaling, handled in _apply_logo
-                loader.signals.finished.connect(self._apply_logo)
-                QThreadPool.globalInstance().start(loader)
+                loader = ImageLoader(
+                    url,
+                    logo_compose_spec=(
+                        target_size[0],
+                        target_size[1],
+                        int(120 * dpr),
+                        int(120 * dpr),
+                        int(-20 * dpr),
+                    ),
+                )
+                loader.signals.finished_img.connect(self._apply_logo)
+                get_image_pool().start(loader)
                 
         # Overlay gradient for text readability
         self.overlay = QWidget(self.img)
@@ -138,34 +146,21 @@ class CategoryCard(QWidget):
         dpr = self.devicePixelRatioF()
         pixmap = QPixmap.fromImage(img)
         pixmap.setDevicePixelRatio(dpr)
+        if self._poster_cache_info:
+            url, tw, th, _ = self._poster_cache_info
+            put_cached_pixmap(url, tw, th, pixmap)
         self.img.setPixmap(pixmap)
             
-    def _apply_logo(self, image_data):
-        if not image_data: return
-        from PySide6.QtGui import QImage, QPixmap, QPainter
-        img = QImage()
-        if img.loadFromData(image_data):
-            dpr = self.devicePixelRatioF()
-            # Scale logo down to fit inside a 120x120 box
-            logo_pix = QPixmap.fromImage(img).scaled(int(120 * dpr), int(120 * dpr), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            logo_pix.setDevicePixelRatio(dpr)
-            
-            # Create a 160x240 transparent image
-            final_img = QImage(int(160 * dpr), int(240 * dpr), QImage.Format_ARGB32_Premultiplied)
-            final_img.setDevicePixelRatio(dpr)
-            final_img.fill(Qt.transparent)
-            
-            p = QPainter(final_img)
-            p.setRenderHint(QPainter.SmoothPixmapTransform)
-            
-            # Center the logo in the 160x240 space
-            x = int((160 - logo_pix.width() / dpr) / 2)
-            # Offset y slightly up so it's not covered by the text at the bottom
-            y = int((240 - logo_pix.height() / dpr) / 2) - 20
-            p.drawPixmap(x, y, logo_pix)
-            p.end()
-            
-            self.img.setPixmap(QPixmap(final_img))
+    def _apply_logo(self, img):
+        if not img or img.isNull(): return
+        from PySide6.QtGui import QPixmap
+        dpr = self.devicePixelRatioF()
+        final_pix = QPixmap.fromImage(img)
+        final_pix.setDevicePixelRatio(dpr)
+        if self._logo_cache_info:
+            logo_key, tw, th, _ = self._logo_cache_info
+            put_cached_pixmap(logo_key, tw, th, final_pix)
+        self.img.setPixmap(final_pix)
 
     def enterEvent(self, event):
         self.hover_overlay.show()
@@ -194,28 +189,22 @@ class PersonCard(QWidget):
         layout.setContentsMargins(0,0,0,0)
         layout.setAlignment(Qt.AlignCenter)
         
-        from ui.movie_card import RoundedImage, ImageLoader
         self.img = RoundedImage()
         self.img.setFixedSize(img_width, img_height)
-        self.img.setStyleSheet("background-color: #1A1C23; border-radius: 8px;") 
+        self.img.setStyleSheet("background-color: #1A1C23; border-radius: 8px;")
+        self._profile_cache_info = None
         if data.get("profile_path"):
             url = data["profile_path"]
             dpr = self.devicePixelRatioF()
             target_size = (int(self.img_width * dpr), int(self.img_height * dpr))
-            cached_img = ImageLoader.check_mem_cache(url)
-            
-            if cached_img:
-                from PySide6.QtGui import QImage
-                img = QImage()
-                if img.loadFromData(cached_img):
-                    scaled_img = img.scaled(target_size[0], target_size[1], Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                    self._apply_image(scaled_img)
-                else:
-                    self._apply_image(None)
+            self._profile_cache_info = (url, target_size[0], target_size[1], dpr)
+            cached_pix = get_cached_pixmap(url, target_size[0], target_size[1])
+            if cached_pix is not None:
+                self.img.setPixmap(cached_pix)
             else:
                 loader = ImageLoader(url, target_size=target_size)
                 loader.signals.finished_img.connect(self._apply_image)
-                QThreadPool.globalInstance().start(loader)
+                get_image_pool().start(loader)
 
         # Hover highlight overlay on the photo (hidden by default)
         self.hover_overlay = QWidget(self.img)
@@ -247,6 +236,9 @@ class PersonCard(QWidget):
         dpr = self.devicePixelRatioF()
         pixmap = QPixmap.fromImage(img)
         pixmap.setDevicePixelRatio(dpr)
+        if self._profile_cache_info:
+            url, tw, th, _ = self._profile_cache_info
+            put_cached_pixmap(url, tw, th, pixmap)
         self.img.setPixmap(pixmap)
 
     def enterEvent(self, event):

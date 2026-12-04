@@ -2,7 +2,7 @@ from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCursor
 
-from ui.movie_card import ImageLoader
+from ui.movie_card import ImageLoader, get_cached_pixmap, put_cached_pixmap, get_image_pool
 
 class SeasonCard(QWidget):
     def __init__(self, season, on_click_callback=None, width=150):
@@ -59,12 +59,16 @@ class SeasonCard(QWidget):
             
         url = f"https://image.tmdb.org/t/p/w500{path}"
         
-        from PySide6.QtCore import QThreadPool
         dpr = self.devicePixelRatioF()
         target_size = (int(self.poster_lbl.width() * dpr), int(self.poster_lbl.height() * dpr))
+        self._poster_cache_info = (url, target_size[0], target_size[1])
+        cached_pix = get_cached_pixmap(url, target_size[0], target_size[1])
+        if cached_pix is not None:
+            self.poster_lbl.setPixmap(cached_pix)
+            return
         self.loader = ImageLoader(url, target_size=target_size)
         self.loader.signals.finished_img.connect(self.on_poster_loaded)
-        QThreadPool.globalInstance().start(self.loader)
+        get_image_pool().start(self.loader)
             
     def on_poster_loaded(self, img):
         if not img:
@@ -74,6 +78,9 @@ class SeasonCard(QWidget):
         from PySide6.QtGui import QPixmap
         pixmap = QPixmap.fromImage(img)
         pixmap.setDevicePixelRatio(self.devicePixelRatioF())
+        info = getattr(self, "_poster_cache_info", None)
+        if info:
+            put_cached_pixmap(info[0], info[1], info[2], pixmap)
         self.poster_lbl.setPixmap(pixmap)
         
     def enterEvent(self, event):

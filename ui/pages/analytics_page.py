@@ -1,9 +1,37 @@
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
                              QScrollArea, QFrame, QGridLayout, QSizePolicy, QGraphicsDropShadowEffect)
-from PySide6.QtCore import Qt, Signal, QPropertyAnimation, QEasingCurve, QVariantAnimation
-from PySide6.QtGui import QCursor, QColor
-import json
-import database
+from PySide6.QtCore import Qt, Signal, QPropertyAnimation, QEasingCurve, QVariantAnimation, QObject, QRunnable, QThreadPool
+from PySide6.QtGui import QCursor, QColor, QFontMetrics
+import shiboken6
+import tmdb_api
+
+
+class _AnalyticsWorkerSignals(QObject):
+    finished = Signal(int, dict)
+
+
+class _AnalyticsWorker(QRunnable):
+    def __init__(self, gen: int):
+        super().__init__()
+        self.gen = gen
+        self.signals = _AnalyticsWorkerSignals()
+
+    def run(self):
+        try:
+            data = tmdb_api.get_analytics_data()
+        except Exception as exc:
+            print(f"AnalyticsWorker error: {exc}")
+            data = {
+                "connected": tmdb_api.is_account_connected(),
+                "expired": tmdb_api.is_session_expired(),
+                "watched": [],
+                "wishlist_movies_count": 0,
+                "wishlist_tv_count": 0,
+            }
+        try:
+            self.signals.finished.emit(self.gen, data)
+        except RuntimeError:
+            pass
 
 class HoverAnimatedWidget(QWidget):
     clicked = Signal(str, str)
@@ -54,22 +82,29 @@ class ClickableBarItem(HoverAnimatedWidget):
         layout.setContentsMargins(10, 0, 10, 0)
         layout.setSpacing(15)
         
-        # Name label
-        name_lbl = QLabel(name)
-        name_lbl.setFixedWidth(130)
-        name_lbl.setStyleSheet("color: #E2E8F0; font-size: 13px; font-weight: 500; background: transparent;")
+        # Name label (fixed width with clean ellipsis so long studio names never push pills out)
+        name_lbl = QLabel()
+        name_lbl.setFixedWidth(126)
+        name_lbl.setStyleSheet("/* NOTHEME */ color: #E2E8F0; font-size: 13px; font-weight: 500; background: transparent;")
+        name_lbl.ensurePolished()
+        fm = QFontMetrics(name_lbl.font())
+        name_lbl.setText(fm.elidedText(str(name), Qt.ElideRight, 122))
+        if str(name) != name_lbl.text():
+            name_lbl.setToolTip(str(name))
         
         # Bar container
         bar_container = QWidget()
         bar_container.setStyleSheet("background: transparent;")
+        bar_container.setMinimumWidth(30)
         bar_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         bar_container_layout = QVBoxLayout(bar_container)
         bar_container_layout.setContentsMargins(0, 8, 0, 8)
         
         # The actual bar with gradient
         self.bar = QFrame()
+        self.bar.setMinimumWidth(0)
         grad = f"qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0, stop: 0 {gradient_start}, stop: 1 {gradient_end})"
-        self.bar.setStyleSheet(f"background: {grad}; border-radius: 6px;")
+        self.bar.setStyleSheet(f"/* NOTHEME */ background: {grad}; border-radius: 6px;")
         
         percentage = (value / max_value) if max_value > 0 else 0
         
@@ -82,8 +117,11 @@ class ClickableBarItem(HoverAnimatedWidget):
         
         # Value Pill
         val_lbl = QLabel(str(value))
+        val_lbl.setMinimumWidth(42)
+        val_lbl.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         val_lbl.setAlignment(Qt.AlignCenter)
         val_lbl.setStyleSheet(f"""
+            /* NOTHEME */
             QLabel {{
                 background-color: rgba(255, 255, 255, 0.08);
                 color: {gradient_end};
@@ -95,7 +133,7 @@ class ClickableBarItem(HoverAnimatedWidget):
         """)
         
         layout.addWidget(name_lbl)
-        layout.addWidget(bar_container)
+        layout.addWidget(bar_container, 1)
         layout.addWidget(val_lbl)
 
 class VerticalBarItem(QWidget):
@@ -103,7 +141,9 @@ class VerticalBarItem(QWidget):
         super().__init__()
         self.category = category
         self.name = name
-        self.setFixedWidth(46)
+        self.setMinimumWidth(20)
+        self.setMaximumWidth(46)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 10, 4, 10)
@@ -167,46 +207,91 @@ class AnalyticsPage(QWidget):
         
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
-        
+        main_layout.setSpacing(0)
+
         # Header
-        header_lbl = QLabel("Analytics & Discovery")
-        header_lbl.setStyleSheet("font-size: 28px; font-weight: bold; color: white; padding-bottom: 20px;")
-        main_layout.addWidget(header_lbl)
+        from ui.components import create_page_header
+        header_layout, _ = create_page_header("Analytics & Discovery")
+        main_layout.addLayout(header_layout)
         
         # Scroll Area
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll.setStyleSheet("QScrollArea { border: none; background-color: transparent; }")
         
         main_layout.addWidget(self.scroll)
+        self._load_gen = 0
+        self._workers: set = set()
         self.load_data()
-        
+
     def load_data(self):
         if self.scroll.widget():
             self.scroll.widget().deleteLater()
-            
+
         content = QWidget()
         content.setStyleSheet("background-color: transparent;")
         self.content_layout = QVBoxLayout(content)
         self.content_layout.setSpacing(30)
-        self.content_layout.setContentsMargins(0, 0, 20, 40)
-        
+        self.content_layout.setContentsMargins(10, 10, 20, 40)
+
         self.scroll.setWidget(content)
-            
-        movies = database.get_movies()
-        watched = [m for m in movies if m.get("status") == "watched"]
-        
+
+        self._load_gen += 1
+        gen = self._load_gen
+
+        if not tmdb_api.is_account_connected():
+            msg = (
+                "Your TMDB session expired — reconnect your account in Settings to generate Analytics!"
+                if tmdb_api.is_session_expired()
+                else "Connect your TMDB account in Settings to generate Analytics!"
+            )
+            self._render_empty_state(msg)
+            return
+
+        self._render_empty_state("Loading analytics from TMDB...")
+
+        worker = _AnalyticsWorker(gen)
+        self._workers.add(worker)
+        worker.signals.finished.connect(lambda g, payload, w=worker: self._on_analytics_loaded(g, payload, w))
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_analytics_loaded(self, gen: int, payload: dict, worker):
+        self._workers.discard(worker)
+        if not shiboken6.isValid(self) or gen != self._load_gen:
+            return
+
+        if self.scroll.widget():
+            self.scroll.widget().deleteLater()
+
+        content = QWidget()
+        content.setStyleSheet("background-color: transparent;")
+        self.content_layout = QVBoxLayout(content)
+        self.content_layout.setSpacing(30)
+        self.content_layout.setContentsMargins(10, 10, 20, 40)
+
+        self.scroll.setWidget(content)
+
+        if not payload.get("connected"):
+            msg = (
+                "Your TMDB session expired — reconnect your account in Settings to generate Analytics!"
+                if (payload.get("expired") or tmdb_api.is_session_expired())
+                else "Connect your TMDB account in Settings to generate Analytics!"
+            )
+            self._render_empty_state(msg)
+            return
+
+        watched = payload.get("watched", [])
         watched_movies_count = sum(1 for m in watched if m.get("media_type", "movie") == "movie")
         watched_tv_count = sum(1 for m in watched if m.get("media_type") == "tv")
-        
-        wishlist_movies_count = sum(1 for m in movies if m.get("status") == "watch_later" and m.get("media_type", "movie") == "movie")
-        wishlist_tv_count = sum(1 for m in movies if m.get("status") == "watch_later" and m.get("media_type") == "tv")
-        
-        if not movies:
+        wishlist_movies_count = payload.get("wishlist_movies_count", 0)
+        wishlist_tv_count = payload.get("wishlist_tv_count", 0)
+
+        if not watched and wishlist_movies_count == 0 and wishlist_tv_count == 0:
             self._render_empty_state()
             return
-        
+
         if not watched:
             self._render_empty_state("No watched movies yet.\nMark some movies as watched to generate beautiful analytics!")
             return
@@ -224,7 +309,8 @@ class AnalyticsPage(QWidget):
         """)
         
         stats_layout = QHBoxLayout(stats_frame)
-        stats_layout.setContentsMargins(40, 30, 40, 30)
+        stats_layout.setContentsMargins(20, 20, 20, 20)
+        stats_layout.setSpacing(12)
         
         def create_stat_widget(title_text, val_text, color):
             w = QWidget()
@@ -233,10 +319,10 @@ class AnalyticsPage(QWidget):
             l.setContentsMargins(0, 0, 0, 0)
             
             t = QLabel(title_text)
-            t.setStyleSheet("color: #A0AEC0; font-size: 13px; text-transform: uppercase; font-weight: 700; letter-spacing: 1px;")
+            t.setStyleSheet("color: #A0AEC0; font-size: 12px; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;")
             
             v = QLabel(val_text)
-            v.setStyleSheet(f"color: {color}; font-size: 36px; font-weight: 800;")
+            v.setStyleSheet(f"color: {color}; font-size: 32px; font-weight: 800;")
             
             l.addWidget(t)
             l.addWidget(v)
@@ -259,6 +345,8 @@ class AnalyticsPage(QWidget):
         # Setup Grid for Charts
         charts_layout = QGridLayout()
         charts_layout.setSpacing(25)
+        charts_layout.setColumnStretch(0, 1)
+        charts_layout.setColumnStretch(1, 1)
         self.content_layout.addLayout(charts_layout)
         
         # 2. Studio Loyalty
@@ -366,24 +454,55 @@ class AnalyticsPage(QWidget):
         ThemeManager.apply_theme_to_widget(self)
 
     def _build_horizontal_card(self, grid, row, col, title, data_dict, grad_start, grad_end):
-        top_items = sorted(data_dict.items(), key=lambda x: x[1], reverse=True)[:10]
+        all_items = sorted(data_dict.items(), key=lambda x: x[1], reverse=True)
         card, layout = self.create_card(title)
-        
-        if top_items:
-            max_val = top_items[0][1]
-            for name, count in top_items:
-                bar = ClickableBarItem(title, name, count, max_val, grad_start, grad_end)
-                bar.clicked.connect(self.on_chart_clicked)
-                layout.addWidget(bar)
+
+        if all_items:
+            max_val = all_items[0][1]
+            chunk_size = 30
+            state = {"next_idx": 0}
+
+            def _append_batch():
+                if not shiboken6.isValid(card):
+                    return
+                start = state["next_idx"]
+                end = min(start + chunk_size, len(all_items))
+                if start >= end:
+                    return
+                for name, count in all_items[start:end]:
+                    bar = ClickableBarItem(title, name, count, max_val, grad_start, grad_end)
+                    bar.clicked.connect(self.on_chart_clicked)
+                    layout.addWidget(bar)
+                state["next_idx"] = end
+                if start > 0:
+                    content = layout.parentWidget()
+                    layout.invalidate()
+                    layout.activate()
+                    if content is not None:
+                        content.adjustSize()
+                        content.updateGeometry()
+
+            _append_batch()
+
+            if len(all_items) > chunk_size:
+                sb = card._scroll_area.verticalScrollBar()
+
+                def _on_scroll(val):
+                    if state["next_idx"] < len(all_items) and val >= max(0, sb.maximum() - 120):
+                        _append_batch()
+
+                sb.valueChanged.connect(_on_scroll)
         else:
             self._add_empty_label(layout)
-            
+
         grid.addWidget(card, row, col)
         
     def _build_rating_card(self, grid, row, col, ratings):
         card, layout = self.create_card("Rating Distribution")
         
         h_layout = QHBoxLayout()
+        h_layout.setContentsMargins(0, 0, 0, 0)
+        h_layout.setSpacing(4)
         h_layout.setAlignment(Qt.AlignCenter)
         
         max_rtg = max(ratings.values()) if ratings else 0
@@ -406,7 +525,7 @@ class AnalyticsPage(QWidget):
 
     def create_card(self, title_text):
         card = QFrame()
-        card.setFixedHeight(480)  # Fixed height for all cards
+        card.setFixedHeight(473)  # Fits top 10 rows cleanly (396px inside ~398px viewport); >10 rows scroll smoothly
         card.setStyleSheet("""
             QFrame {
                 background: transparent;
@@ -415,8 +534,8 @@ class AnalyticsPage(QWidget):
         """)
         
         wrapper = QVBoxLayout(card)
-        wrapper.setContentsMargins(24, 24, 24, 24)
-        wrapper.setSpacing(15)
+        wrapper.setContentsMargins(20, 20, 20, 20)
+        wrapper.setSpacing(12)
         
         title = QLabel(title_text)
         title.setStyleSheet("color: #FFFFFF; font-size: 17px; font-weight: 700; background: transparent; border: none;")
@@ -424,6 +543,7 @@ class AnalyticsPage(QWidget):
         
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        card._scroll_area = scroll
         scroll.setStyleSheet("""
             QScrollArea {
                 background: transparent; 
@@ -455,7 +575,8 @@ class AnalyticsPage(QWidget):
         
         # Use content as the parent for the returned layout
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(0, 0, 10, 0) # Right margin for scrollbar
+        layout.setContentsMargins(0, 0, 12, 0) # Gutter prevents vertical scrollbar from touching pills
+        layout.setSpacing(4)
         layout.setAlignment(Qt.AlignTop)
         
         return card, layout
@@ -465,9 +586,9 @@ class AnalyticsPage(QWidget):
             message = "Your collection is empty.\nWatch some movies to generate beautiful analytics!"
         empty = QLabel(message)
         empty.setAlignment(Qt.AlignCenter)
-        empty.setStyleSheet("color: #4A5070; font-size: 18px; font-weight: 500;")
-        self.content_layout.addWidget(empty)
-        self.content_layout.addStretch()
+        empty.setWordWrap(True)
+        empty.setStyleSheet("color: #A0AEC0; font-size: 16px; font-weight: 500; margin: 20px; background: transparent;")
+        self.content_layout.addWidget(empty, 1)
 
 
     def on_chart_clicked(self, category, value):

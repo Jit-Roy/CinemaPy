@@ -1,4 +1,4 @@
-import database
+import config_store
 from PySide6.QtWidgets import QApplication
 
 class ThemeManager:
@@ -20,20 +20,27 @@ class ThemeManager:
         
     @classmethod
     def load_theme(cls):
-        theme_name = database.get_setting("theme", cls.DEFAULT_THEME)
+        theme_name = config_store.get_setting("theme", cls.DEFAULT_THEME)
         if theme_name not in cls.THEMES:
             theme_name = cls.DEFAULT_THEME
         cls._current_theme_name = theme_name
-        cls.apply_theme_to_svgs()
-        from PySide6.QtGui import QPixmapCache
-        QPixmapCache.clear()
+
+        applied_svg_theme = config_store.get_setting("applied_svg_theme")
+        if applied_svg_theme is None and theme_name == cls.DEFAULT_THEME:
+            # Bundled SVG icons already ship in the default theme color.
+            config_store.set_setting("applied_svg_theme", theme_name)
+        elif applied_svg_theme != theme_name:
+            cls.apply_theme_to_svgs()
+            config_store.set_setting("applied_svg_theme", theme_name)
+            from PySide6.QtGui import QPixmapCache
+            QPixmapCache.clear()
         return theme_name
 
     @classmethod
     def set_theme(cls, theme_name):
         if theme_name in cls.THEMES:
             cls._current_theme_name = theme_name
-            database.set_setting("theme", theme_name)
+            config_store.set_setting("theme", theme_name)
             cls.apply_theme_to_app()
             
     @classmethod
@@ -44,9 +51,17 @@ class ThemeManager:
             
         target_theme = cls.THEMES[cls._current_theme_name]
         new_ss = stylesheet
+        target_primary_light = cls.lighten_hex(target_theme["primary"], 0.2)
+        target_secondary_light = cls.lighten_hex(target_theme["secondary"], 0.2)
         for name, colors in cls.THEMES.items():
             if name == cls._current_theme_name:
                 continue
+            src_primary_light = cls.lighten_hex(colors["primary"], 0.2)
+            src_secondary_light = cls.lighten_hex(colors["secondary"], 0.2)
+            new_ss = new_ss.replace(src_primary_light, target_primary_light)
+            new_ss = new_ss.replace(src_primary_light.lower(), target_primary_light.lower())
+            new_ss = new_ss.replace(src_secondary_light, target_secondary_light)
+            new_ss = new_ss.replace(src_secondary_light.lower(), target_secondary_light.lower())
             new_ss = new_ss.replace(colors["primary"], target_theme["primary"])
             new_ss = new_ss.replace(colors["secondary"], target_theme["secondary"])
             
@@ -82,6 +97,7 @@ class ThemeManager:
         
         # 1. Update SVGs on disk first
         cls.apply_theme_to_svgs()
+        config_store.set_setting("applied_svg_theme", cls._current_theme_name)
         
         # 2. Clear icon cache so reloads fetch the new SVG colors
         QPixmapCache.clear()

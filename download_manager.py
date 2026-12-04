@@ -2,9 +2,7 @@ import os
 import asyncio
 from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool
 import threading
-import yt_dlp
-import database
-import downloader
+import config_store
 
 class WorkerSignals(QObject):
     progress = Signal(int, dict)
@@ -13,28 +11,6 @@ class WorkerSignals(QObject):
 class ProbeWorkerSignals(QObject):
     progress = Signal(int, dict)
     finished = Signal(int, dict, str)
-
-class ProbeWorker(QRunnable):
-    def __init__(self, tmdb_id, url):
-        super().__init__()
-        self.tmdb_id = tmdb_id
-        self.url = url
-        self.signals = ProbeWorkerSignals()
-
-    def run(self):
-        try:
-            import sys
-            if sys.platform == 'win32':
-                asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-            
-            import downloader
-            def progress_cb(data):
-                self.signals.progress.emit(self.tmdb_id, data)
-                
-            results, cookies = asyncio.run(downloader.probe_all_servers(self.url, progress_callback=progress_cb))
-            self.signals.finished.emit(self.tmdb_id, results, "")
-        except Exception as e:
-            self.signals.finished.emit(self.tmdb_id, {}, str(e))
 
 class FastProbeWorker(QRunnable):
     def __init__(self, tmdb_id, m3u8_url, embed_url, cookies=None, headers=None):
@@ -75,6 +51,7 @@ class FastProbeWorker(QRunnable):
             def progress_cb(msg):
                 self.signals.progress.emit(self.tmdb_id, {"type": "log", "message": msg})
             
+            import yt_dlp
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 progress_cb("Probing fast stream...")
                 info = ydl.extract_info(self.m3u8_url, download=False)
@@ -172,7 +149,7 @@ class DownloadManager(QObject):
         self._initialized = True
         self.active_downloads = {} # tmdb_id -> { "movie_data": ..., "status": ... }
         self.abort_events = {}
-        self.download_path = database.get_setting("download_dir", os.path.join(os.path.expanduser("~"), "Downloads"))
+        self.download_path = config_store.get_setting("download_dir", os.path.join(os.path.expanduser("~"), "Downloads"))
         application_path = os.path.join(os.getenv('LOCALAPPDATA', os.path.expanduser('~')), 'CinemaPy')
         os.makedirs(application_path, exist_ok=True)
         self.history_file = os.path.join(application_path, "downloads_history.json")
@@ -182,7 +159,7 @@ class DownloadManager(QObject):
     def set_download_path(self, path):
         self.download_path = path
         os.makedirs(self.download_path, exist_ok=True)
-        database.set_setting("download_dir", path)
+        config_store.set_setting("download_dir", path)
 
     def load_history(self):
         import json
@@ -234,28 +211,6 @@ class DownloadManager(QObject):
                     os.remove(tmp_file)
                 except OSError:
                     pass
-
-    def start_probe(self, movie_data):
-        tmdb_id = movie_data["id"]
-        url = f"https://vidsrc.sbs/movie/{tmdb_id}"
-        
-        if tmdb_id not in self.active_downloads:
-            self.active_downloads[tmdb_id] = {
-                "movie_data": movie_data,
-                "status": "Probing servers...",
-                "percent": 0.0,
-                "speed": 0,
-                "eta": 0,
-            }
-        else:
-            self.active_downloads[tmdb_id]["status"] = "Probing servers..."
-            
-        self.status_updated.emit(tmdb_id, "Probing servers...")
-        
-        worker = ProbeWorker(tmdb_id, url)
-        worker.signals.progress.connect(self._on_worker_progress)
-        worker.signals.finished.connect(self._on_probe_finished)
-        QThreadPool.globalInstance().start(worker)
 
     def _on_probe_finished(self, tmdb_id, results, error_msg):
         if not error_msg and results:

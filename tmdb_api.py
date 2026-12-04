@@ -1,17 +1,15 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
+import threading
 import time
-import requests
-from dotenv import load_dotenv
+import config_store
+import net_client
 
-import sys
-
-# Use global AppData directory for all app data
-application_path = os.path.join(os.getenv('LOCALAPPDATA', os.path.expanduser('~')), 'CinemaPy')
-os.makedirs(application_path, exist_ok=True)
-
-ENV_PATH = os.path.join(application_path, ".env")
-load_dotenv(ENV_PATH)
-TMDB_API_KEY = os.getenv("TMDB_API_KEY")
+TMDB_API_KEY = (config_store.get_setting("tmdb_api_key") or "").strip() or None
+TMDB_SESSION_ID = (config_store.get_setting("tmdb_session_id") or "").strip() or None
+TMDB_ACCOUNT_ID = config_store.get_setting("tmdb_account_id")
+TMDB_USERNAME = config_store.get_setting("tmdb_username")
 BASE_URL = "https://api.tmdb.org/3"
 IMAGE_BASE_URL = "https://image.tmdb.org/t/p/w500"
 BACKDROP_BASE_URL = "https://image.tmdb.org/t/p/w1280"
@@ -19,37 +17,502 @@ BACKDROP_BASE_URL = "https://image.tmdb.org/t/p/w1280"
 def get_api_key():
     return TMDB_API_KEY
 
+def is_account_connected() -> bool:
+    return bool(TMDB_API_KEY and TMDB_SESSION_ID and TMDB_ACCOUNT_ID)
+
+def is_session_expired() -> bool:
+    return _session_expired
+
+def get_account_username() -> str | None:
+    return TMDB_USERNAME
+
 def set_api_key(new_key):
-    global TMDB_API_KEY
-    import dotenv
-    env_path = ENV_PATH
-    if not os.path.exists(env_path):
-        open(env_path, 'w').close()
-    dotenv.set_key(env_path, "TMDB_API_KEY", new_key)
+    global TMDB_API_KEY, TMDB_SESSION_ID, TMDB_ACCOUNT_ID, TMDB_USERNAME, _session_expired
+    new_key = (new_key or "").strip()
+    old_key = TMDB_API_KEY
     TMDB_API_KEY = new_key
-    
-    # Clear caches so any previously failed requests (due to bad key) can be retried immediately
+    config_store.set_setting("tmdb_api_key", new_key)
+
+    if old_key and new_key != old_key:
+        # TMDB sessions are bound to the API key that created them.
+        TMDB_SESSION_ID = None
+        TMDB_ACCOUNT_ID = None
+        TMDB_USERNAME = None
+        _session_expired = False
+        config_store.update_settings({
+            "tmdb_session_id": None,
+            "tmdb_account_id": None,
+            "tmdb_username": None,
+        })
+
     _search_cache.clear()
     _details_cache.clear()
+    invalidate_db_cache(clear_account_items=True)
 
 # ---------------------------------------------------------------------------
-# Per-session caches
+# Per-session caches, 7-day metadata disk cache & TMDB Account State
 # ---------------------------------------------------------------------------
+_META_TTL_SECONDS = 7 * 24 * 60 * 60
+_META_DETAILS_MAX = 1000
 _search_cache = {}
-_details_cache = {}          # movie_id -> full details dict
+_details_cache = {}          # movie_id / tv_{id} -> full details dict
 _person_credits_cache = {}
-_db_status_cache = None      # None means "dirty / needs refresh"
+_db_status_cache = None      # None means "dirty / needs sync"
+_account_items = None        # {"watched": [...], "watch_later": [...]}
+_series_cache = {}           # ("movie"|"tv", id) -> series_name
+_meta_mem_cache = {}         # key -> (ts, data) for genres/languages/countries
+_session_expired = False
+_meta_disk_cache = None      # lazy-loaded {"details": {}, "meta": {}}
+_meta_disk_dirty = False
+_cache_lock = threading.Lock()
+_meta_lock = threading.Lock()
+_meta_disk_lock = threading.Lock()
+_account_lock = threading.Lock()
 
-# Global session for connection pooling (Keep-Alive)
-_session = requests.Session()
+
+def _meta_cache_path() -> str:
+    return os.path.join(config_store.APP_DATA_DIR, "meta_cache.json")
+
+
+def _load_meta_disk_cache() -> dict:
+    """Lazily read 7-day metadata cache on first use (never during app startup)."""
+    global _meta_disk_cache, _meta_disk_dirty
+    with _meta_disk_lock:
+        if _meta_disk_cache is not None:
+            return _meta_disk_cache
+        cache = {"details": {}, "meta": {}}
+        path = _meta_cache_path()
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    if isinstance(loaded.get("details"), dict):
+                        cache["details"] = loaded["details"]
+                    if isinstance(loaded.get("meta"), dict):
+                        cache["meta"] = loaded["meta"]
+            except (OSError, ValueError, TypeError):
+                pass
+        _meta_disk_cache = cache
+        _meta_disk_dirty = False
+        return _meta_disk_cache
+
+
+def _flush_meta_disk_cache(force: bool = False) -> None:
+    global _meta_disk_dirty
+    with _meta_disk_lock:
+        if _meta_disk_cache is None or (not force and not _meta_disk_dirty):
+            return
+        details = _meta_disk_cache.setdefault("details", {})
+        now = time.time()
+        # Prune expired entries first, then enforce size cap
+        expired_keys = [
+            k for k, v in details.items()
+            if not isinstance(v, dict) or (now - float(v.get("ts", 0))) >= _META_TTL_SECONDS
+        ]
+        for k in expired_keys:
+            details.pop(k, None)
+        while len(details) > _META_DETAILS_MAX:
+            try:
+                details.pop(next(iter(details)))
+            except (RuntimeError, StopIteration, KeyError):
+                break
+        path = _meta_cache_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp_path = f"{path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(_meta_disk_cache, f)
+            os.replace(tmp_path, path)
+            _meta_disk_dirty = False
+        except OSError:
+            pass
+
+
+def _get_disk_detail(cache_key: str) -> dict | None:
+    global _meta_disk_dirty
+    cache = _load_meta_disk_cache()
+    with _meta_disk_lock:
+        entry = cache["details"].get(cache_key)
+        if not isinstance(entry, dict):
+            return None
+        ts = float(entry.get("ts", 0))
+        if (time.time() - ts) >= _META_TTL_SECONDS:
+            cache["details"].pop(cache_key, None)
+            _meta_disk_dirty = True
+            return None
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            return None
+        # LRU touch within disk dict
+        cache["details"].pop(cache_key, None)
+        cache["details"][cache_key] = entry
+        return dict(data)
+
+
+def _put_disk_detail(cache_key: str, data: dict, persist: bool = True) -> None:
+    global _meta_disk_dirty
+    cache = _load_meta_disk_cache()
+    clean = dict(data)
+    clean.pop("status", None)
+    with _meta_disk_lock:
+        details = cache["details"]
+        if cache_key in details:
+            details.pop(cache_key)
+        details[cache_key] = {"ts": time.time(), "data": clean}
+        while len(details) > _META_DETAILS_MAX:
+            try:
+                details.pop(next(iter(details)))
+            except (RuntimeError, StopIteration, KeyError):
+                break
+        _meta_disk_dirty = True
+    if persist:
+        _flush_meta_disk_cache()
+
+
+def _get_disk_meta(meta_key: str):
+    global _meta_disk_dirty
+    cache = _load_meta_disk_cache()
+    with _meta_disk_lock:
+        entry = cache["meta"].get(meta_key)
+        if not isinstance(entry, dict):
+            return None
+        if (time.time() - float(entry.get("ts", 0))) >= _META_TTL_SECONDS:
+            cache["meta"].pop(meta_key, None)
+            _meta_disk_dirty = True
+            return None
+        return entry.get("data")
+
+
+def _put_disk_meta(meta_key: str, data) -> None:
+    global _meta_disk_dirty
+    cache = _load_meta_disk_cache()
+    with _meta_disk_lock:
+        cache["meta"][meta_key] = {"ts": time.time(), "data": data}
+        _meta_disk_dirty = True
+    _flush_meta_disk_cache()
+
+
+_SESSION_AUTH_STATUS_CODES = {3, 14, 17, 36}
+
+
+def _extract_tmdb_status_code(body: bytes | None) -> int | None:
+    if not body:
+        return None
+    try:
+        parsed = json.loads(body.decode("utf-8", errors="ignore"))
+        if isinstance(parsed, dict) and parsed.get("status_code") is not None:
+            return int(parsed["status_code"])
+    except Exception:
+        pass
+    return None
+
+
+def _confirm_session_expired(exc: net_client.HTTPError) -> bool:
+    """Verify via TMDB error code and GET /account before wiping saved session credentials."""
+    if not TMDB_API_KEY or not TMDB_SESSION_ID:
+        return False
+
+    code = _extract_tmdb_status_code(getattr(exc, "body", b""))
+    if code == 7:
+        # Invalid API key is not a revoked user session; keep saved session intact.
+        return False
+    if code is not None and code not in _SESSION_AUTH_STATUS_CODES:
+        return False
+
+    try:
+        acct = net_client.get_json(
+            f"{BASE_URL}/account",
+            params={"api_key": TMDB_API_KEY, "session_id": TMDB_SESSION_ID},
+            headers=_tmdb_headers(),
+            timeout=8,
+        )
+        # If /account returns a valid profile id, the saved session is still active.
+        if isinstance(acct, dict) and acct.get("id"):
+            return False
+        # Empty dict without id (e.g. unit-test mock returning {}) confirms invalid profile.
+        return True
+    except net_client.HTTPError as probe_exc:
+        if probe_exc.status == 401:
+            probe_code = _extract_tmdb_status_code(getattr(probe_exc, "body", b""))
+            if probe_code == 7:
+                return False
+            return probe_code is None or probe_code in _SESSION_AUTH_STATUS_CODES
+        return False
+    except Exception:
+        # Network/timeout errors must never wipe the persisted user session.
+        return False
+
+
+def _handle_expired_session() -> None:
+    global TMDB_SESSION_ID, TMDB_ACCOUNT_ID, TMDB_USERNAME, _session_expired
+    global _db_status_cache, _account_items
+    TMDB_SESSION_ID = None
+    TMDB_ACCOUNT_ID = None
+    TMDB_USERNAME = None
+    _session_expired = True
+    config_store.update_settings({
+        "tmdb_session_id": None,
+        "tmdb_account_id": None,
+        "tmdb_username": None,
+    })
+    _account_items = {"watched": [], "watch_later": []}
+    _db_status_cache = {}
+    _person_credits_cache.clear()
+
+
+def _tmdb_headers():
+    return {
+        "User-Agent": "WorldsIveWatched/1.0",
+        "Accept": "application/json",
+    }
+
+
+_TRANSIENT_HTTP_STATUSES = (429, 500, 502, 503, 504)
+
+
+def _make_request(endpoint, params=None, retries=4, use_cache=True, raise_on_status=()):
+    if not TMDB_API_KEY:
+        print("Error: TMDB_API_KEY is not set.")
+        return {}
+    if params is None:
+        params = {}
+
+    cache_key = (endpoint, frozenset((k, v) for k, v in params.items() if k != "api_key"))
+    if use_cache:
+        with _cache_lock:
+            if cache_key in _search_cache:
+                timestamp, data = _search_cache[cache_key]
+                if time.time() - timestamp < 300:  # 5 minutes cache
+                    return data
+
+    req_params = dict(params)
+    req_params["api_key"] = TMDB_API_KEY
+    headers = _tmdb_headers()
+    for attempt in range(retries):
+        try:
+            data = net_client.get_json(
+                f"{BASE_URL}{endpoint}", params=req_params, headers=headers, timeout=10
+            )
+            if use_cache:
+                with _cache_lock:
+                    _enforce_cache_limit(_search_cache)
+                    _search_cache[cache_key] = (time.time(), data)
+            return data
+        except net_client.RequestConnectionError:
+            if attempt + 1 < retries:
+                delay = net_client.compute_retry_delay(attempt, base=0.5, cap=8.0)
+                print(f"Connection error on {endpoint}, retrying in {delay:.2f}s ({attempt+1}/{retries})...")
+                time.sleep(delay)
+                continue
+        except net_client.HTTPError as exc:
+            if exc.status in _TRANSIENT_HTTP_STATUSES and attempt + 1 < retries:
+                delay = net_client.compute_retry_delay(attempt, getattr(exc, "retry_after", None), base=1.0, cap=15.0)
+                time.sleep(delay)
+                continue
+            if exc.status in raise_on_status:
+                raise
+            print(f"API HTTP Error ({endpoint}): {exc}")
+            break
+        except Exception as e:
+            print(f"API Error ({endpoint}): {e}")
+            break
+
+    return {}
+
+
+def _make_post_request(endpoint, json_body, params=None, retries=3):
+    if not TMDB_API_KEY:
+        raise RuntimeError("TMDB API Key is not set.")
+    req_params = dict(params or {})
+    req_params["api_key"] = TMDB_API_KEY
+    headers = _tmdb_headers()
+    for attempt in range(retries):
+        try:
+            return net_client.post_json(
+                f"{BASE_URL}{endpoint}",
+                params=req_params,
+                headers=headers,
+                json_body=json_body,
+                timeout=12,
+            )
+        except net_client.RequestConnectionError:
+            if attempt + 1 >= retries:
+                raise
+            time.sleep(net_client.compute_retry_delay(attempt, base=0.5, cap=8.0))
+        except net_client.HTTPError as exc:
+            if exc.status in _TRANSIENT_HTTP_STATUSES and attempt + 1 < retries:
+                time.sleep(net_client.compute_retry_delay(attempt, getattr(exc, "retry_after", None), base=1.0, cap=15.0))
+                continue
+            raise
+    return {}
+
+
+def start_auth_flow() -> tuple[str, str]:
+    """Create a TMDB request token and return (request_token, approval_url)."""
+    if not TMDB_API_KEY:
+        raise RuntimeError("Please save your TMDB API Key first.")
+    data = _make_request("/authentication/token/new", use_cache=False)
+    token = data.get("request_token")
+    if not token:
+        raise RuntimeError("Could not obtain a TMDB request token. Check your API key.")
+    return token, f"https://www.themoviedb.org/authenticate/{token}"
+
+
+def complete_auth_flow(request_token: str) -> dict | None:
+    """Exchange an approved request token for a session_id; returns None if not yet approved."""
+    global TMDB_SESSION_ID, TMDB_ACCOUNT_ID, TMDB_USERNAME, _session_expired
+    if not TMDB_API_KEY:
+        raise RuntimeError("TMDB API Key is not set.")
+    try:
+        sess_data = _make_post_request(
+            "/authentication/session/new",
+            {"request_token": request_token},
+            retries=1,
+        )
+    except net_client.HTTPError as exc:
+        if exc.status == 401:
+            return None
+        raise
+
+    session_id = sess_data.get("session_id")
+    if not session_id:
+        return None
+
+    acct = _make_request(
+        "/account",
+        params={"session_id": session_id},
+        use_cache=False,
+        raise_on_status=(401,),
+    )
+    account_id = acct.get("id")
+    if not account_id:
+        raise RuntimeError("Failed to fetch TMDB account profile.")
+    username = acct.get("username") or acct.get("name") or str(account_id)
+
+    TMDB_SESSION_ID = session_id
+    TMDB_ACCOUNT_ID = int(account_id)
+    TMDB_USERNAME = username
+    _session_expired = False
+    config_store.update_settings({
+        "tmdb_session_id": TMDB_SESSION_ID,
+        "tmdb_account_id": TMDB_ACCOUNT_ID,
+        "tmdb_username": TMDB_USERNAME,
+    })
+    invalidate_db_cache(clear_account_items=True)
+    return {"account_id": TMDB_ACCOUNT_ID, "username": TMDB_USERNAME}
+
+
+def disconnect_account() -> None:
+    """Disconnect the current TMDB session from AppData settings."""
+    global TMDB_SESSION_ID, TMDB_ACCOUNT_ID, TMDB_USERNAME, _session_expired
+    if TMDB_API_KEY and TMDB_SESSION_ID:
+        try:
+            net_client.delete_json(
+                f"{BASE_URL}/authentication/session",
+                params={"api_key": TMDB_API_KEY},
+                headers=_tmdb_headers(),
+                json_body={"session_id": TMDB_SESSION_ID},
+                timeout=5,
+            )
+        except Exception:
+            pass
+    TMDB_SESSION_ID = None
+    TMDB_ACCOUNT_ID = None
+    TMDB_USERNAME = None
+    _session_expired = False
+    config_store.update_settings({
+        "tmdb_session_id": None,
+        "tmdb_account_id": None,
+        "tmdb_username": None,
+    })
+    invalidate_db_cache(clear_account_items=True)
+
+
+def _fetch_all_account_pages(list_kind: str, media_type: str) -> list[dict]:
+    plural = "movies" if media_type == "movie" else "tv"
+    endpoint = f"/account/{TMDB_ACCOUNT_ID}/{list_kind}/{plural}"
+    base_params = {"session_id": TMDB_SESSION_ID, "language": "en-US", "sort_by": "created_at.desc"}
+
+    first = _make_request(
+        endpoint, {**base_params, "page": 1}, use_cache=False, raise_on_status=(401,)
+    )
+    raw_items = list(first.get("results", []))
+    total_pages = min(int(first.get("total_pages") or 1), 50)
+
+    if total_pages > 1:
+        def _fetch_page(p: int):
+            return _make_request(
+                endpoint, {**base_params, "page": p}, use_cache=False, raise_on_status=(401,)
+            ).get("results", [])
+
+        with ThreadPoolExecutor(max_workers=min(8, total_pages - 1)) as pool:
+            for page_results in pool.map(_fetch_page, range(2, total_pages + 1)):
+                raw_items.extend(page_results)
+
+    status_val = "watched" if list_kind == "favorite" else "watch_later"
+    formatter = _format_tv if media_type == "tv" else _format_movie
+    formatted = []
+    for raw in raw_items:
+        item = formatter(raw)
+        item["status"] = status_val
+        key = (media_type, item["id"])
+        if media_type == "tv":
+            item["series_name"] = item.get("title")
+        elif key in _series_cache:
+            item["series_name"] = _series_cache[key]
+        formatted.append(item)
+    return formatted
+
+
+def _sync_account_cache(force: bool = False):
+    global _db_status_cache, _account_items, _session_expired
+    with _account_lock:
+        if not force and _db_status_cache is not None and _account_items is not None:
+            return
+
+        if not is_account_connected():
+            _account_items = {"watched": [], "watch_later": []}
+            _db_status_cache = {}
+            return
+
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                fut_fav_m = pool.submit(_fetch_all_account_pages, "favorite", "movie")
+                fut_fav_tv = pool.submit(_fetch_all_account_pages, "favorite", "tv")
+                fut_wl_m = pool.submit(_fetch_all_account_pages, "watchlist", "movie")
+                fut_wl_tv = pool.submit(_fetch_all_account_pages, "watchlist", "tv")
+
+                watched = fut_fav_m.result() + fut_fav_tv.result()
+                watch_later = fut_wl_m.result() + fut_wl_tv.result()
+        except net_client.HTTPError as exc:
+            if exc.status == 401 and _confirm_session_expired(exc):
+                _handle_expired_session()
+                return
+            raise
+
+        _session_expired = False
+
+        status_map = {}
+        for m in watch_later:
+            status_map[f"{m.get('media_type', 'movie')}_{m['id']}"] = "watch_later"
+        for m in watched:
+            status_map[f"{m.get('media_type', 'movie')}_{m['id']}"] = "watched"
+
+        # Keep single-status parity if an item exists in both TMDB lists
+        watched_keys = {f"{m.get('media_type', 'movie')}_{m['id']}" for m in watched}
+        watch_later = [m for m in watch_later if f"{m.get('media_type', 'movie')}_{m['id']}" not in watched_keys]
+
+        _account_items = {"watched": watched, "watch_later": watch_later}
+        _db_status_cache = status_map
+
 
 def _get_db_status_map():
-    """Return the cached DB status map, refreshing only when dirty."""
-    global _db_status_cache
+    """Return the cached TMDB account status map, syncing once per session or after writes."""
     if _db_status_cache is None:
-        import database
-        _db_status_cache = {f"{m.get('media_type', 'movie')}_{m['id']}": m["status"] for m in database.get_movies()}
-    return _db_status_cache
+        _sync_account_cache()
+    return _db_status_cache or {}
+
 
 def _enforce_cache_limit(cache_dict, max_size=300):
     """Prevent unbounded memory growth using simple LRU-ish eviction."""
@@ -60,55 +523,194 @@ def _enforce_cache_limit(cache_dict, max_size=300):
             pass
 
 
-def invalidate_db_cache():
-    """Call this whenever the database is written to."""
-    global _db_status_cache
+def invalidate_db_cache(clear_account_items: bool = False):
+    """Invalidate cached status/person credits; preserve detail cache unless account changed."""
+    global _db_status_cache, _account_items
     _db_status_cache = None
-    # Also clear the details cache so stale statuses are not served
-    _details_cache.clear()
-    # Clear the person credits cache — inject_db_status runs on those too
+    if clear_account_items:
+        _account_items = None
     _person_credits_cache.clear()
 
 
-def _make_request(endpoint, params=None, retries=3):
-    if not TMDB_API_KEY:
-        print("Error: TMDB_API_KEY is not set.")
-        return {}
-    if params is None:
-        params = {}
-        
-    cache_key = (endpoint, frozenset((k, v) for k, v in params.items() if k != "api_key"))
-    if cache_key in _search_cache:
-        timestamp, data = _search_cache[cache_key]
-        if time.time() - timestamp < 300:  # 5 minutes cache
-            return data
+def _upsert_account_list(target_status: str, item_copy: dict) -> None:
+    if _account_items is None:
+        return
+    m_type = item_copy.get("media_type", "movie")
+    m_id = item_copy.get("id")
+    for bucket in ("watched", "watch_later"):
+        _account_items[bucket] = [
+            x for x in _account_items[bucket]
+            if not (x.get("id") == m_id and x.get("media_type", "movie") == m_type)
+        ]
+    if target_status in ("watched", "watch_later"):
+        item_copy["status"] = target_status
+        _account_items[target_status].insert(0, item_copy)
 
-    params["api_key"] = TMDB_API_KEY
-    headers = {
-        "User-Agent": "WorldsIveWatched/1.0",
-        "Accept": "application/json"
-    }
-    for attempt in range(retries):
-        try:
-            response = _session.get(
-                f"{BASE_URL}{endpoint}", params=params, headers=headers, timeout=10
+
+def set_media_status(movie_data: dict, new_status: str) -> None:
+    """Persist Watched (Favorite) or Watch Later (Watchlist) state via TMDB POST API."""
+    if not is_account_connected():
+        raise RuntimeError("Connect your TMDB account in Settings first to save movies.")
+
+    media_type = movie_data.get("media_type", "movie")
+    tmdb_id = int(movie_data["id"])
+    status_key = f"{media_type}_{tmdb_id}"
+
+    _sync_account_cache()
+    if not is_account_connected():
+        if _session_expired:
+            raise RuntimeError("Your TMDB session expired or was revoked. Please reconnect in Settings.")
+        raise RuntimeError("Connect your TMDB account in Settings first to save movies.")
+    prev_status = (_db_status_cache or {}).get(status_key)
+
+    try:
+        if new_status == "watched":
+            _make_post_request(
+                f"/account/{TMDB_ACCOUNT_ID}/favorite",
+                {"media_type": media_type, "media_id": tmdb_id, "favorite": True},
+                {"session_id": TMDB_SESSION_ID},
             )
-            response.raise_for_status()
-            data = response.json()
-            _enforce_cache_limit(_search_cache)
-            _search_cache[cache_key] = (time.time(), data)
-            return data
-        except requests.exceptions.ConnectionError:
-            print(f"Connection error on {endpoint}, retrying ({attempt+1}/{retries})...")
-            time.sleep(0.5)
-        except Exception as e:
-            print(f"API Error ({endpoint}): {e}")
-            break
+            if prev_status == "watch_later":
+                _make_post_request(
+                    f"/account/{TMDB_ACCOUNT_ID}/watchlist",
+                    {"media_type": media_type, "media_id": tmdb_id, "watchlist": False},
+                    {"session_id": TMDB_SESSION_ID},
+                )
+        elif new_status == "watch_later":
+            _make_post_request(
+                f"/account/{TMDB_ACCOUNT_ID}/watchlist",
+                {"media_type": media_type, "media_id": tmdb_id, "watchlist": True},
+                {"session_id": TMDB_SESSION_ID},
+            )
+            if prev_status == "watched":
+                _make_post_request(
+                    f"/account/{TMDB_ACCOUNT_ID}/favorite",
+                    {"media_type": media_type, "media_id": tmdb_id, "favorite": False},
+                    {"session_id": TMDB_SESSION_ID},
+                )
+        elif new_status == "remove":
+            if prev_status in ("watched", None):
+                _make_post_request(
+                    f"/account/{TMDB_ACCOUNT_ID}/favorite",
+                    {"media_type": media_type, "media_id": tmdb_id, "favorite": False},
+                    {"session_id": TMDB_SESSION_ID},
+                )
+            if prev_status in ("watch_later", None):
+                _make_post_request(
+                    f"/account/{TMDB_ACCOUNT_ID}/watchlist",
+                    {"media_type": media_type, "media_id": tmdb_id, "watchlist": False},
+                    {"session_id": TMDB_SESSION_ID},
+                )
+    except net_client.HTTPError as exc:
+        if exc.status == 401:
+            if _confirm_session_expired(exc):
+                _handle_expired_session()
+                raise RuntimeError("Your TMDB session expired or was revoked. Please reconnect in Settings.")
+            raise RuntimeError("TMDB temporarily rejected the request (HTTP 401). Check your API key or try again.")
+        raise
 
-    return {}
+    with _account_lock:
+        if _db_status_cache is not None:
+            if new_status == "remove":
+                _db_status_cache.pop(status_key, None)
+            else:
+                _db_status_cache[status_key] = new_status
+        item_copy = dict(movie_data)
+        if media_type == "tv":
+            item_copy["series_name"] = item_copy.get("title") or item_copy.get("name")
+        elif ("movie", tmdb_id) in _series_cache:
+            item_copy["series_name"] = _series_cache[("movie", tmdb_id)]
+        _upsert_account_list(new_status, item_copy)
+
+    _person_credits_cache.clear()
 
 
-import database
+def get_account_movies_summary(status: str, refresh: bool = False) -> list[dict]:
+    """Return Collection ('watched') or Wishlist ('watch_later') items synced from TMDB."""
+    _sync_account_cache(force=refresh)
+    if _account_items is None:
+        return []
+    return list(_account_items.get(status, []))
+
+
+def enrich_series_names(items: list[dict]) -> bool:
+    """Resolve TMDB belongs_to_collection series_name for movies concurrently."""
+    pending = [
+        m for m in items
+        if m.get("media_type", "movie") == "movie" and ("movie", m["id"]) not in _series_cache
+    ]
+    if not pending:
+        changed = False
+        for m in items:
+            if m.get("media_type", "movie") == "movie" and "series_name" not in m:
+                m["series_name"] = _series_cache.get(("movie", m["id"]))
+                if m["series_name"]:
+                    changed = True
+        return changed
+
+    def _resolve(m: dict):
+        det = get_movie_details(m["id"], _persist=False)
+        s_name = det.get("series_name") if det else None
+        _series_cache[("movie", m["id"])] = s_name
+        return m, s_name
+
+    changed = False
+    with ThreadPoolExecutor(max_workers=min(16, len(pending))) as pool:
+        for m, s_name in pool.map(_resolve, pending):
+            m["series_name"] = s_name
+            if s_name:
+                changed = True
+    _flush_meta_disk_cache()
+    return changed
+
+
+def get_analytics_data() -> dict:
+    """Fetch & enrich watched/wishlist TMDB items concurrently for AnalyticsPage."""
+    _sync_account_cache()
+    watched = list((_account_items or {}).get("watched", []))
+    watch_later = list((_account_items or {}).get("watch_later", []))
+
+    wishlist_movies_count = sum(1 for m in watch_later if m.get("media_type", "movie") == "movie")
+    wishlist_tv_count = sum(1 for m in watch_later if m.get("media_type") == "tv")
+
+    def _enrich_one(m: dict) -> dict:
+        m_type = m.get("media_type", "movie")
+        det = get_tv_details(m["id"], _persist=False) if m_type == "tv" else get_movie_details(m["id"], _persist=False)
+        if not det:
+            return m
+        enriched = dict(m)
+        for field in (
+            "runtime",
+            "genres",
+            "director",
+            "cast",
+            "production_companies",
+            "original_language",
+            "production_countries",
+            "series_name",
+            "vote_average",
+            "release_date",
+        ):
+            if field in det:
+                enriched[field] = det[field]
+        if m_type == "movie":
+            _series_cache[("movie", m["id"])] = det.get("series_name")
+            m["series_name"] = det.get("series_name")
+        return enriched
+
+    enriched_watched = []
+    if watched:
+        with ThreadPoolExecutor(max_workers=min(16, len(watched))) as pool:
+            enriched_watched = list(pool.map(_enrich_one, watched))
+        _flush_meta_disk_cache()
+
+    return {
+        "connected": is_account_connected(),
+        "expired": is_session_expired(),
+        "watched": enriched_watched,
+        "wishlist_movies_count": wishlist_movies_count,
+        "wishlist_tv_count": wishlist_tv_count,
+    }
 
 
 def inject_db_status(movies_list):
@@ -232,10 +834,20 @@ def get_trending_people(page=1):
 
 
 
-def get_movie_details(movie_id):
-    """Fetch full movie details. Results are cached for the session lifetime."""
-    if movie_id in _details_cache:
-        return _details_cache[movie_id]
+def get_movie_details(movie_id, _persist: bool = True):
+    """Fetch full movie details using RAM LRU + 7-day disk TTL cache."""
+    with _cache_lock:
+        cached = _details_cache.get(movie_id)
+    if cached is not None:
+        return inject_db_status([dict(cached)])[0]
+
+    disk_key = f"movie_{movie_id}"
+    disk_cached = _get_disk_detail(disk_key)
+    if disk_cached is not None:
+        with _cache_lock:
+            _enforce_cache_limit(_details_cache, max_size=_META_DETAILS_MAX)
+            _details_cache[movie_id] = disk_cached
+        return inject_db_status([dict(disk_cached)])[0]
 
     data = _make_request(f"/movie/{movie_id}", {"append_to_response": "credits,videos,similar,recommendations"})
     if not data:
@@ -278,14 +890,26 @@ def get_movie_details(movie_id):
     rec_data = data.get("recommendations", {}).get("results", [])
     movie["recommendations"] = [_format_movie(m) for m in rec_data]
 
+    _put_disk_detail(disk_key, movie, persist=_persist)
     result = inject_db_status([movie])[0]
-    _enforce_cache_limit(_details_cache)
-    _details_cache[movie_id] = result
-    return result
+    with _cache_lock:
+        _enforce_cache_limit(_details_cache, max_size=_META_DETAILS_MAX)
+        _details_cache[movie_id] = result
+    return dict(result)
 
-def get_tv_details(tv_id):
-    if f"tv_{tv_id}" in _details_cache:
-        return _details_cache[f"tv_{tv_id}"]
+def get_tv_details(tv_id, _persist: bool = True):
+    mem_key = f"tv_{tv_id}"
+    with _cache_lock:
+        cached = _details_cache.get(mem_key)
+    if cached is not None:
+        return inject_db_status([dict(cached)])[0]
+
+    disk_cached = _get_disk_detail(mem_key)
+    if disk_cached is not None:
+        with _cache_lock:
+            _enforce_cache_limit(_details_cache, max_size=_META_DETAILS_MAX)
+            _details_cache[mem_key] = disk_cached
+        return inject_db_status([dict(disk_cached)])[0]
 
     data = _make_request(f"/tv/{tv_id}", {"append_to_response": "credits,videos,similar,recommendations"})
     if not data:
@@ -326,10 +950,12 @@ def get_tv_details(tv_id):
     rec_data = data.get("recommendations", {}).get("results", [])
     tv["recommendations"] = [_format_tv(m) for m in rec_data]
 
+    _put_disk_detail(mem_key, tv, persist=_persist)
     result = inject_db_status([tv])[0]
-    _enforce_cache_limit(_details_cache)
-    _details_cache[f"tv_{tv_id}"] = result
-    return result
+    with _cache_lock:
+        _enforce_cache_limit(_details_cache, max_size=_META_DETAILS_MAX)
+        _details_cache[mem_key] = result
+    return dict(result)
 
 def get_similar_movies(movie_id, page=1):
     data = _make_request(f"/movie/{movie_id}/similar", {"language": "en-US", "page": page})
@@ -445,26 +1071,50 @@ def get_person_full_credits(person_id, page=1):
     return inject_db_status(list(page_items))
 
 
-from functools import lru_cache
+def _get_or_fetch_meta(meta_key: str, fetcher):
+    with _meta_lock:
+        mem = _meta_mem_cache.get(meta_key)
+        if mem is not None:
+            ts, data = mem
+            if (time.time() - ts) < _META_TTL_SECONDS:
+                return data
+            _meta_mem_cache.pop(meta_key, None)
 
-@lru_cache(maxsize=2)
+        disk = _get_disk_meta(meta_key)
+        if disk is not None:
+            _meta_mem_cache[meta_key] = (time.time(), disk)
+            return disk
+
+        fresh = fetcher()
+        if fresh:
+            _meta_mem_cache[meta_key] = (time.time(), fresh)
+            _put_disk_meta(meta_key, fresh)
+        return fresh
+
+
 def get_genres(media_type="movie"):
-    data = _make_request(f"/genre/{media_type}/list", {"language": "en-US"})
-    return data.get("genres", [])
+    return _get_or_fetch_meta(
+        f"genres_{media_type}",
+        lambda: _make_request(f"/genre/{media_type}/list", {"language": "en-US"}).get("genres", []),
+    )
 
-@lru_cache(maxsize=1)
+
 def get_languages():
-    data = _make_request("/configuration/languages")
-    if data and isinstance(data, list):
-        return sorted(data, key=lambda x: x.get("english_name", ""))
-    return []
+    def _fetch():
+        data = _make_request("/configuration/languages")
+        if data and isinstance(data, list):
+            return sorted(data, key=lambda x: x.get("english_name", ""))
+        return []
+    return _get_or_fetch_meta("languages", _fetch)
 
-@lru_cache(maxsize=1)
+
 def get_countries():
-    data = _make_request("/configuration/countries")
-    if data and isinstance(data, list):
-        return sorted(data, key=lambda x: x.get("english_name", ""))
-    return []
+    def _fetch():
+        data = _make_request("/configuration/countries")
+        if data and isinstance(data, list):
+            return sorted(data, key=lambda x: x.get("english_name", ""))
+        return []
+    return _get_or_fetch_meta("countries", _fetch)
 
 
 
@@ -510,6 +1160,8 @@ def _matches_genre_filters(item, params):
 def advanced_discover(params, page=1, media_type="movie"):
     params = params.copy()
     show_me = params.pop("show_me", None)
+    if show_me in ("unseen", "unseen_unwishlisted") and not is_account_connected():
+        show_me = None
     query = params.pop("query", None)
     endpoint_search = f"/search/{media_type}"
     # /discover/multi does not exist on TMDB — fall back to movie when no query

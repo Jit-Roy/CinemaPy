@@ -1,20 +1,9 @@
-from PySide6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QStackedWidget
+from PySide6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QStackedWidget, QMessageBox
 from PySide6.QtCore import Qt, QEvent, QRunnable, QThreadPool, Signal, QObject, QTimer
-import database
+import sys
 import tmdb_api
 
 from ui.pages.discover_page import DiscoverPage
-from ui.pages.movies_page import MoviesPage
-from ui.pages.tv_page import TvPage
-from ui.pages.collection_page import CollectionPage
-from ui.pages.wishlist_page import WishlistPage
-from ui.pages.detail_page import MovieDetailPage
-from ui.pages.grid_page import GridPage
-from ui.pages.person_page import PersonPage
-from ui.pages.season_page import SeasonPage
-from ui.pages.analytics_page import AnalyticsPage
-from ui.pages.downloads_page import DownloadsPage
-from ui.pages.settings_page import SettingsPage
 from ui.theme_manager import ThemeManager
 
 
@@ -33,14 +22,13 @@ class TabStack(QStackedWidget):
 
 
 # ---------------------------------------------------------------------------
-# Worker: fetch details + write DB off the GUI thread
+# Worker: sync Watchlist / Favorite status via TMDB POST API off GUI thread
 # ---------------------------------------------------------------------------
 class _StatusWorkerSignals(QObject):
-    finished = Signal(object, str)   # movie_data dict, new_status
+    finished = Signal(object, str, bool, str)   # movie_data dict, new_status, success, error_msg
 
 
 class _StatusWorker(QRunnable):
-    """Used when change_status is triggered from a carousel card (no cached details)."""
     def __init__(self, movie_data, new_status):
         super().__init__()
         self.movie_data = movie_data
@@ -49,41 +37,14 @@ class _StatusWorker(QRunnable):
 
     def run(self):
         try:
-            media_type = self.movie_data.get("media_type", "movie")
-            if media_type == "tv":
-                details = tmdb_api.get_tv_details(self.movie_data["id"])
-            else:
-                details = tmdb_api.get_movie_details(self.movie_data["id"])
-            series_name = details.get("series_name") if details else None
-            vote_average = details.get("vote_average") if details else self.movie_data.get("vote_average")
-            release_date = details.get("release_date") if details else self.movie_data.get("release_date")
-            prod_countries = details.get("production_countries") if details else None
-        except Exception:
-            series_name = None
-            vote_average = self.movie_data.get("vote_average")
-            release_date = self.movie_data.get("release_date")
-            prod_countries = None
-
-        database.add_movie(
-            self.movie_data["id"],
-            self.movie_data.get("title") or self.movie_data.get("name", "Unknown"),
-            self.movie_data.get("poster_path"),
-            self.new_status,
-            series_name,
-            vote_average,
-            release_date,
-            runtime=details.get("runtime") if details else None,
-            genres=details.get("genres") if details else None,
-            director=details.get("director") if details else None,
-            cast=details.get("cast") if details else None,
-            production_companies=details.get("production_companies") if details else None,
-            original_language=details.get("original_language") if details else None,
-            production_countries=prod_countries,
-            media_type=self.movie_data.get("media_type", "movie")
-        )
-        tmdb_api.invalidate_db_cache()
+            tmdb_api.set_media_status(self.movie_data, self.new_status)
+            success = True
+            error_msg = ""
+        except Exception as exc:
+            success = False
+            error_msg = str(exc)
         try:
-            self.signals.finished.emit(self.movie_data, self.new_status)
+            self.signals.finished.emit(self.movie_data, self.new_status, success, error_msg)
         except RuntimeError:
             pass
 
@@ -133,49 +94,33 @@ class MainWindow(QMainWindow):
         self.tab_search_texts = {} 
 
         self.discover_page = DiscoverPage(self.change_status, self.show_movie_detail, self.show_person_detail, self.show_grid_view)
-        self.movies_page = MoviesPage(self.change_status, self.show_movie_detail, self.show_grid_view)
-        self.tv_page = TvPage(self.change_status, self.show_movie_detail, self.show_grid_view)
-        
-        self.collection_page = CollectionPage(self.change_status, self.show_movie_detail)
-        self.wishlist_page = WishlistPage(self.change_status, self.show_movie_detail)
-        self.analytics_page = AnalyticsPage(self.show_grid_view)
-        self.downloads_page = DownloadsPage()
-        self.settings_page = SettingsPage()
-        self.settings_page.api_key_changed.connect(self._on_api_key_changed)
+        self.movies_page = None
+        self.tv_page = None
+        self.collection_page = None
+        self.wishlist_page = None
+        self.analytics_page = None
+        self.downloads_page = None
+        self.settings_page = None
 
         self.current_media_type = "movie"
 
-        # Create a TabStack for each main tab
-        self.tab_stacks = {}
+        # Create lightweight TabStacks; only Discover (index 0) is populated at startup.
+        # Tabs 1..7 and sub-pages (detail/grid/person/season) are imported & created lazily.
         # Indices: 0: Discover, 1: Movies, 2: TV, 3: Collection, 4: Wishlist, 5: Analytics, 6: Downloads, 7: Settings
-        for idx, main_widget in enumerate([self.discover_page, self.movies_page, self.tv_page, self.collection_page, self.wishlist_page, self.analytics_page, self.downloads_page, self.settings_page]):
-            
-            # YIELD TO OS TO PREVENT HANG!
-            # Adding 40 heavy widgets synchronously locks the UI thread, causing Windows 11 to 
-            # assume the app is frozen during startup and drop the taskbar icon!
-            QApplication.processEvents()
-
+        self.tab_stacks = {}
+        for idx in range(8):
             t_stack = TabStack(idx)
-            t_stack.addWidget(main_widget) # Inner Index 0
-            t_stack.main_page = main_widget
-            
-            # Add dedicated Detail and Grid pages if applicable
+            if idx == 0:
+                t_stack.addWidget(self.discover_page)  # Inner Index 0
+                t_stack.main_page = self.discover_page
+            else:
+                t_stack.addWidget(QWidget())           # Lazy slot for Inner Index 0
+
             if idx in (0, 1, 2, 3, 4, 5):
-                detail = MovieDetailPage(self.go_back_to_previous_page, self.change_status, self.show_movie_detail, self.show_person_detail, self.show_grid_view, self.show_season_detail)
-                grid = GridPage(self.go_back_to_previous_page, self.change_status, self.show_movie_detail)
-                person = PersonPage(self.go_back_to_previous_page, self.change_status, self.show_movie_detail, self.show_grid_view)
-                season = SeasonPage(self.go_back_to_previous_page)
-                t_stack.addWidget(detail) # Inner Index 1
-                t_stack.addWidget(grid)   # Inner Index 2
-                t_stack.addWidget(person) # Inner Index 3
-                t_stack.addWidget(season) # Inner Index 4
-                t_stack.detail_page = detail
-                t_stack.grid_page = grid
-                t_stack.person_page = person
-                t_stack.season_page = season
-                self.all_detail_pages.append(detail)
-                self.all_grid_pages.append(grid)
-                
+                # Reserve slots 1..4 (detail, grid, person, season) for lazy instantiation
+                for _ in range(4):
+                    t_stack.addWidget(QWidget())
+
             t_stack.currentChanged.connect(self._on_inner_page_changed)
             self.tab_stacks[idx] = t_stack
             self.main_stack.addWidget(t_stack)
@@ -183,16 +128,117 @@ class MainWindow(QMainWindow):
         self.center_layout.addWidget(self.main_stack)
         self.layout.addWidget(self.center_area, 1)
 
-        # Load initial data for lists
-        self.collection_page.load_lists()
-        self.wishlist_page.load_lists()
-        
         self.collection_dirty = False
         self.wishlist_dirty = False
         self.analytics_dirty = False
-        
-        ThemeManager.apply_theme_to_app()
+
         QApplication.instance().installEventFilter(self)
+
+    def _swap_stack_slot(self, t_stack, slot_idx: int, real_widget: QWidget):
+        old = t_stack.widget(slot_idx)
+        t_stack.insertWidget(slot_idx, real_widget)
+        if old is not None:
+            t_stack.removeWidget(old)
+            old.deleteLater()
+        return real_widget
+
+    def _ensure_tab_page(self, index: int):
+        t_stack = self.tab_stacks.get(index)
+        if t_stack is None:
+            return None, False
+        if t_stack.main_page is not None:
+            return t_stack.main_page, False
+
+        if index == 1:
+            from ui.pages.movies_page import MoviesPage
+            page = MoviesPage(self.change_status, self.show_movie_detail, self.show_grid_view)
+            self.movies_page = page
+        elif index == 2:
+            from ui.pages.tv_page import TvPage
+            page = TvPage(self.change_status, self.show_movie_detail, self.show_grid_view)
+            self.tv_page = page
+        elif index == 3:
+            from ui.pages.collection_page import CollectionPage
+            page = CollectionPage(self.change_status, self.show_movie_detail)
+            self.collection_page = page
+            page.load_lists()
+            self.collection_dirty = False
+        elif index == 4:
+            from ui.pages.wishlist_page import WishlistPage
+            page = WishlistPage(self.change_status, self.show_movie_detail)
+            self.wishlist_page = page
+            page.load_lists()
+            self.wishlist_dirty = False
+        elif index == 5:
+            from ui.pages.analytics_page import AnalyticsPage
+            page = AnalyticsPage(self.show_grid_view)
+            self.analytics_page = page
+            self.analytics_dirty = False
+        elif index == 6:
+            from ui.pages.downloads_page import DownloadsPage
+            page = DownloadsPage()
+            self.downloads_page = page
+        elif index == 7:
+            from ui.pages.settings_page import SettingsPage
+            page = SettingsPage()
+            page.api_key_changed.connect(self._on_api_key_changed)
+            page.account_changed.connect(self._on_account_changed)
+            self.settings_page = page
+        else:
+            return None, False
+
+        t_stack.main_page = page
+        was_on_main = t_stack.currentIndex() == 0
+        self._swap_stack_slot(t_stack, 0, page)
+        if was_on_main:
+            t_stack.setCurrentIndex(0)
+        return page, True
+
+    def _ensure_detail_page(self, t_stack):
+        if t_stack.detail_page is None:
+            from ui.pages.detail_page import MovieDetailPage
+            detail = MovieDetailPage(
+                self.go_back_to_previous_page,
+                self.change_status,
+                self.show_movie_detail,
+                self.show_person_detail,
+                self.show_grid_view,
+                self.show_season_detail,
+            )
+            self._swap_stack_slot(t_stack, 1, detail)
+            t_stack.detail_page = detail
+            self.all_detail_pages.append(detail)
+        return t_stack.detail_page
+
+    def _ensure_grid_page(self, t_stack):
+        if t_stack.grid_page is None:
+            from ui.pages.grid_page import GridPage
+            grid = GridPage(self.go_back_to_previous_page, self.change_status, self.show_movie_detail)
+            self._swap_stack_slot(t_stack, 2, grid)
+            t_stack.grid_page = grid
+            self.all_grid_pages.append(grid)
+        return t_stack.grid_page
+
+    def _ensure_person_page(self, t_stack):
+        if t_stack.person_page is None:
+            from ui.pages.person_page import PersonPage
+            person = PersonPage(
+                self.go_back_to_previous_page,
+                self.change_status,
+                self.show_movie_detail,
+                self.show_grid_view,
+            )
+            self._swap_stack_slot(t_stack, 3, person)
+            t_stack.person_page = person
+        return t_stack.person_page
+
+    def _ensure_season_page(self, t_stack):
+        if t_stack.season_page is None:
+            from ui.pages.season_page import SeasonPage
+            season = SeasonPage(self.go_back_to_previous_page)
+            self._swap_stack_slot(t_stack, 4, season)
+            t_stack.season_page = season
+        return t_stack.season_page
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -394,6 +440,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "search_bar"):
             self.tab_search_texts[old_index] = self.search_bar.text()
 
+        _, created_now = self._ensure_tab_page(index)
+
         self.main_stack.setCurrentIndex(index)
         self.discover_btn.setChecked(False)
         self.movies_btn.setChecked(False)
@@ -414,12 +462,12 @@ class MainWindow(QMainWindow):
                 self.search_bar.setPlaceholderText("Search for a TV series title...")
 
         t_stack = self.tab_stacks.get(index)
-        if t_stack and t_stack.currentIndex() == 0:
-            if index == 3:
+        if t_stack and t_stack.currentIndex() == 0 and not created_now:
+            if index == 3 and self.collection_page is not None:
                 self.collection_page.load_lists()
-            elif index == 4:
+            elif index == 4 and self.wishlist_page is not None:
                 self.wishlist_page.load_lists()
-            elif index == 5:
+            elif index == 5 and self.analytics_page is not None:
                 self.analytics_page.load_data()
 
 
@@ -432,20 +480,52 @@ class MainWindow(QMainWindow):
     def _on_api_key_changed(self):
         """Called when the user saves a new TMDB API Key from the settings page."""
         self.discover_page.load_discover_content()
-        self.movies_page.load_home_content()
-        self.tv_page.load_home_content()
+        if self.movies_page is not None:
+            self.movies_page.load_home_content()
+        if self.tv_page is not None:
+            self.tv_page.load_home_content()
+        self._on_account_changed()
+
+    def _on_account_changed(self):
+        """Refresh TMDB-synced views when account connects, disconnects, or key changes."""
+        self.collection_dirty = True
+        self.wishlist_dirty = True
         self.analytics_dirty = True
+        if self.collection_page is not None:
+            self.collection_page.load_lists(force_refresh=True)
+            self.collection_dirty = False
+        if self.wishlist_page is not None:
+            self.wishlist_page.load_lists(force_refresh=True)
+            self.wishlist_dirty = False
+        for detail_page in getattr(self, 'all_detail_pages', []):
+            detail_page.update_buttons()
+        for grid_page in getattr(self, 'all_grid_pages', []):
+            grid_page.refresh_status()
+            if getattr(grid_page, "filter_bar", None) is not None:
+                grid_page.filter_bar.refresh_account_state()
+        for page in (self.discover_page, self.movies_page, self.tv_page):
+            if page is None:
+                continue
+            if getattr(page, "filter_bar", None) is not None:
+                page.filter_bar.refresh_account_state()
+            if hasattr(page, "refresh_carousels"):
+                page.refresh_carousels()
+            hero_carousel = getattr(page, "hero_carousel", None)
+            if hero_carousel is not None:
+                hero_carousel.refresh_status()
 
     def show_person_detail(self, person_id):
         t_stack = self.main_stack.currentWidget()
-        if not isinstance(t_stack, TabStack) or not t_stack.person_page: return
-        
+        if not isinstance(t_stack, TabStack) or t_stack.tab_index not in (0, 1, 2, 3, 4, 5):
+            return
+        person_page = self._ensure_person_page(t_stack)
+
         current_index = t_stack.currentIndex()
-        state = t_stack.detail_page.movie_data if current_index == 1 else (t_stack.person_page.person_id if current_index == 3 and hasattr(t_stack.person_page, 'person_id') else None)
+        state = t_stack.detail_page.movie_data if (current_index == 1 and t_stack.detail_page) else (person_page.person_id if current_index == 3 and hasattr(person_page, 'person_id') else None)
         self._record_navigation(t_stack, current_index, state)
-        
-        t_stack.person_page.person_id = person_id
-        t_stack.person_page.load_person(person_id)
+
+        person_page.person_id = person_id
+        person_page.load_person(person_id)
         t_stack.setCurrentIndex(3)
 
     def _get_current_page_state(self, t_stack):
@@ -477,26 +557,30 @@ class MainWindow(QMainWindow):
 
     def show_season_detail(self, tv_id, tv_name, season_number):
         t_stack = self.main_stack.currentWidget()
-        if not isinstance(t_stack, TabStack) or not t_stack.season_page: return
-        
+        if not isinstance(t_stack, TabStack) or t_stack.tab_index not in (0, 1, 2, 3, 4, 5):
+            return
+        season_page = self._ensure_season_page(t_stack)
+
         current_index = t_stack.currentIndex()
         state = self._get_current_page_state(t_stack)
         self._record_navigation(t_stack, current_index, state)
-        
-        t_stack.season_page.load_season(tv_id, tv_name, season_number)
+
+        season_page.load_season(tv_id, tv_name, season_number)
         t_stack.setCurrentIndex(4)
 
     def show_movie_detail(self, movie_data):
         t_stack = self.main_stack.currentWidget()
-        if not isinstance(t_stack, TabStack) or not t_stack.detail_page: return
-        
+        if not isinstance(t_stack, TabStack) or t_stack.tab_index not in (0, 1, 2, 3, 4, 5):
+            return
+        detail_page = self._ensure_detail_page(t_stack)
+
         current_index = t_stack.currentIndex()
         state = self._get_current_page_state(t_stack)
         self._record_navigation(t_stack, current_index, state)
-        
+
         # Inject fresh DB status so buttons are correct from the very first render
         tmdb_api.inject_db_status([movie_data])
-        t_stack.detail_page.load_movie(movie_data)
+        detail_page.load_movie(movie_data)
         t_stack.setCurrentIndex(1)
 
     def show_analytics_discovery(self, category, value):
@@ -541,17 +625,18 @@ class MainWindow(QMainWindow):
 
     def show_grid_view(self, title, fetch_func, initial_params=None, card_renderer=None, show_filter_bar=True, media_type="movie"):
         t_stack = self.main_stack.currentWidget()
-        if not isinstance(t_stack, TabStack) or not t_stack.grid_page:
+        if not isinstance(t_stack, TabStack) or t_stack.tab_index not in (0, 1, 2, 3, 4, 5):
             # If triggered from somewhere without a grid (like downloads), force switch to Home
             self.switch_page(0, getattr(self, "home_btn", self.discover_btn))
             t_stack = self.tab_stacks[0]
-            
+        grid_page = self._ensure_grid_page(t_stack)
+
         current_index = t_stack.currentIndex()
         state = self._get_current_page_state(t_stack)
         self._record_navigation(t_stack, current_index, state)
-        
+
         t_stack.is_text_search = initial_params is not None and "query" in initial_params
-        t_stack.grid_page.load_grid(title, fetch_func, initial_params, card_renderer, show_filter_bar, media_type)
+        grid_page.load_grid(title, fetch_func, initial_params, card_renderer, show_filter_bar, media_type)
         t_stack.setCurrentIndex(2)
 
     def setup_top_nav(self):
@@ -683,9 +768,9 @@ class MainWindow(QMainWindow):
         if not isinstance(t_stack, TabStack):
             return
 
-        if t_stack.tab_index == 3 and self.collection_page.current_series is not None:
+        if t_stack.tab_index == 3 and self.collection_page is not None and self.collection_page.current_series is not None:
             self.collection_page.set_series_view(None)
-        elif t_stack.tab_index == 4 and self.wishlist_page.current_series is not None:
+        elif t_stack.tab_index == 4 and self.wishlist_page is not None and self.wishlist_page.current_series is not None:
             self.wishlist_page.set_series_view(None)
         else:
             self.go_back_to_previous_page()
@@ -724,9 +809,11 @@ class MainWindow(QMainWindow):
         elif t_stack.tab_index == 0:
             _do_discover_search()
         elif t_stack.tab_index == 1:
-            self.movies_page.filter_bar._apply()
+            movies_page, _ = self._ensure_tab_page(1)
+            movies_page.filter_bar._apply()
         elif t_stack.tab_index == 2:
-            self.tv_page.filter_bar._apply()
+            tv_page, _ = self._ensure_tab_page(2)
+            tv_page.filter_bar._apply()
         else:
             # Not on home page and not on a search grid, let's switch to discover and search
             self.switch_page(0, self.discover_btn)
@@ -738,23 +825,26 @@ class MainWindow(QMainWindow):
 
     def _restore_page(self, t_stack, page_index, state):
         if page_index == 0:
-            if t_stack.tab_index == 3:
+            self._ensure_tab_page(t_stack.tab_index)
+            if t_stack.tab_index == 3 and self.collection_page is not None:
                 self.collection_page.load_lists()
-            elif t_stack.tab_index == 4:
+            elif t_stack.tab_index == 4 and self.wishlist_page is not None:
                 self.wishlist_page.load_lists()
-            elif t_stack.tab_index == 5:
+            elif t_stack.tab_index == 5 and self.analytics_page is not None:
                 self.analytics_page.load_data()
 
-        elif page_index == 1 and state and t_stack.detail_page:
-            current_id = getattr(t_stack.detail_page, "movie_data", {}).get("id")
+        elif page_index == 1 and state:
+            detail_page = self._ensure_detail_page(t_stack)
+            current_id = getattr(detail_page, "movie_data", {}).get("id")
             if current_id != state.get("id"):
-                t_stack.detail_page.load_movie(state)
-                
+                detail_page.load_movie(state)
+
         elif page_index == 2 and isinstance(state, dict):
-            current_title = getattr(t_stack.grid_page, "current_title", "")
-            current_params = getattr(t_stack.grid_page, "initial_params", None)
+            grid_page = self._ensure_grid_page(t_stack)
+            current_title = getattr(grid_page, "current_title", "")
+            current_params = getattr(grid_page, "initial_params", None)
             if current_title != state.get("title") or current_params != state.get("initial_params"):
-                t_stack.grid_page.load_grid(
+                grid_page.load_grid(
                     state.get("title", ""),
                     state.get("fetch_func"),
                     state.get("initial_params"),
@@ -762,18 +852,20 @@ class MainWindow(QMainWindow):
                     state.get("show_filter_bar", True),
                     state.get("media_type", "movie")
                 )
-                
-        elif page_index == 3 and state and t_stack.person_page:
-            current_person_id = getattr(t_stack.person_page, "person_id", None)
+
+        elif page_index == 3 and state:
+            person_page = self._ensure_person_page(t_stack)
+            current_person_id = getattr(person_page, "person_id", None)
             if current_person_id != state:
-                t_stack.person_page.person_id = state
-                t_stack.person_page.load_person(state)
-                
-        elif page_index == 4 and state and t_stack.season_page:
-            current_tv_id = getattr(t_stack.season_page, "tv_id", None)
-            current_season = getattr(t_stack.season_page, "season_number", None)
+                person_page.person_id = state
+                person_page.load_person(state)
+
+        elif page_index == 4 and state:
+            season_page = self._ensure_season_page(t_stack)
+            current_tv_id = getattr(season_page, "tv_id", None)
+            current_season = getattr(season_page, "season_number", None)
             if current_tv_id != state.get("tv_id") or current_season != state.get("season_number"):
-                t_stack.season_page.load_season(state.get("tv_id"), state.get("tv_name"), state.get("season_number"))
+                season_page.load_season(state.get("tv_id"), state.get("tv_name"), state.get("season_number"))
 
         t_stack.setCurrentIndex(page_index)
 
@@ -807,13 +899,13 @@ class MainWindow(QMainWindow):
             self._update_search_visibility(t_stack)
                 
             if t_stack.currentIndex() == 0:
-                if index == 3 and getattr(self, "collection_dirty", False):
+                if index == 3 and getattr(self, "collection_dirty", False) and self.collection_page is not None:
                     self.collection_page.load_lists()
                     self.collection_dirty = False
-                elif index == 4 and getattr(self, "wishlist_dirty", False):
+                elif index == 4 and getattr(self, "wishlist_dirty", False) and self.wishlist_page is not None:
                     self.wishlist_page.load_lists()
                     self.wishlist_dirty = False
-                elif index == 5 and getattr(self, "analytics_dirty", False):
+                elif index == 5 and getattr(self, "analytics_dirty", False) and self.analytics_page is not None:
                     self.analytics_page.load_data()
                     self.analytics_dirty = False
         else:
@@ -840,55 +932,46 @@ class MainWindow(QMainWindow):
             self.search_wrapper.setVisible(False)
 
     # ------------------------------------------------------------------
-    # change_status — non-blocking; uses cached details when available
+    # change_status — optimistic UI + async TMDB POST API
     # ------------------------------------------------------------------
     def change_status(self, movie_data, new_status):
-        if new_status == "remove":
-            database.remove_movie(movie_data["id"], movie_data.get("media_type", "movie"))
-            movie_data["status"] = None
-            tmdb_api.invalidate_db_cache()
+        if not tmdb_api.is_account_connected():
+            # Revert optimistic card button state and prompt user to connect in Settings
+            tmdb_api.inject_db_status([movie_data])
             self._post_status_update(movie_data, new_status)
+            QMessageBox.information(
+                self,
+                "TMDB Account Required",
+                "Connect your TMDB account in Settings first to save movies to your Collection or Wishlist.",
+            )
             return
 
         # Optimistic UI update so buttons feel instant
-        movie_data["status"] = new_status
+        movie_data["status"] = None if new_status == "remove" else new_status
         for detail_page in getattr(self, 'all_detail_pages', []):
             if detail_page.movie_data and detail_page.movie_data.get("id") == movie_data["id"]:
                 detail_page.update_buttons()
 
-        # If we already have the details from any open detail page, use them directly
-        cached_details = None
-        for detail_page in getattr(self, 'all_detail_pages', []):
-            if detail_page._last_details and detail_page._last_details.get("id") == movie_data["id"]:
-                cached_details = detail_page._last_details
-                break
+        worker = _StatusWorker(movie_data, new_status)
+        self._status_workers = getattr(self, "_status_workers", set())
+        self._status_workers.add(worker)
+        worker.signals.finished.connect(
+            lambda md, ns, ok, err, w=worker: self._on_status_worker_finished(md, ns, ok, err, w)
+        )
+        QThreadPool.globalInstance().start(worker)
 
-        if cached_details:
-            # Synchronous DB write (very fast, local SQLite)
-            database.add_movie(
-                movie_data["id"],
-                movie_data.get("title") or movie_data.get("name", "Unknown"),
-                movie_data.get("poster_path"),
-                new_status,
-                cached_details.get("series_name"),
-                cached_details.get("vote_average") or movie_data.get("vote_average"),
-                cached_details.get("release_date") or movie_data.get("release_date"),
-                runtime=cached_details.get("runtime"),
-                genres=cached_details.get("genres"),
-                director=cached_details.get("director"),
-                cast=cached_details.get("cast"),
-                production_companies=cached_details.get("production_companies"),
-                original_language=cached_details.get("original_language"),
-                production_countries=cached_details.get("production_countries"),
-                media_type=movie_data.get("media_type", "movie")
-            )
-            tmdb_api.invalidate_db_cache()
+    def _on_status_worker_finished(self, movie_data, new_status, success, error_msg, worker):
+        if hasattr(self, "_status_workers"):
+            self._status_workers.discard(worker)
+        if not success:
+            tmdb_api.inject_db_status([movie_data])
             self._post_status_update(movie_data, new_status)
-        else:
-            # Triggered from a carousel card — fetch details asynchronously
-            worker = _StatusWorker(movie_data, new_status)
-            worker.signals.finished.connect(self._post_status_update)
-            QThreadPool.globalInstance().start(worker)
+            if tmdb_api.is_session_expired() and self.settings_page is not None:
+                self.settings_page._refresh_account_ui()
+            title = "TMDB Session Expired" if tmdb_api.is_session_expired() else "TMDB Sync Failed"
+            QMessageBox.warning(self, title, f"Could not update TMDB account: {error_msg}")
+            return
+        self._post_status_update(movie_data, new_status)
 
     def _post_status_update(self, movie_data, new_status):
         """Refresh dependent views after a status change."""
@@ -900,13 +983,13 @@ class MainWindow(QMainWindow):
         if isinstance(t_stack, TabStack) and t_stack.currentIndex() == 0:
             from PySide6.QtCore import QTimer
             current_idx = t_stack.tab_index
-            if current_idx == 3:
+            if current_idx == 3 and self.collection_page is not None:
                 QTimer.singleShot(50, self.collection_page.load_lists)
                 self.collection_dirty = False
-            elif current_idx == 4:
+            elif current_idx == 4 and self.wishlist_page is not None:
                 QTimer.singleShot(50, self.wishlist_page.load_lists)
                 self.wishlist_dirty = False
-            elif current_idx == 5:
+            elif current_idx == 5 and self.analytics_page is not None:
                 QTimer.singleShot(50, self.analytics_page.load_data)
                 self.analytics_dirty = False
                 
@@ -919,6 +1002,8 @@ class MainWindow(QMainWindow):
             
         # Keep all visible home-page cards in sync no matter where the change came from.
         for page in (self.discover_page, self.movies_page, self.tv_page):
+            if page is None:
+                continue
             if hasattr(page, "refresh_carousels"):
                 page.refresh_carousels()
             hero_carousel = getattr(page, "hero_carousel", None)
@@ -927,6 +1012,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         QApplication.instance().removeEventFilter(self)
+        if 'download_manager' not in sys.modules:
+            super().closeEvent(event)
+            return
+
         from download_manager import DownloadManager
         dm = DownloadManager()
         
