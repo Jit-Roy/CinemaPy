@@ -783,9 +783,19 @@ class MainWindow(QMainWindow):
         if not isinstance(t_stack, TabStack):
             return
 
-        if t_stack.tab_index == 3 and self.collection_page is not None and self.collection_page.current_series is not None:
+        if (
+            t_stack.tab_index == 3
+            and t_stack.currentIndex() == 0
+            and self.collection_page is not None
+            and self.collection_page.current_series is not None
+        ):
             self.collection_page.set_series_view(None)
-        elif t_stack.tab_index == 4 and self.wishlist_page is not None and self.wishlist_page.current_series is not None:
+        elif (
+            t_stack.tab_index == 4
+            and t_stack.currentIndex() == 0
+            and self.wishlist_page is not None
+            and self.wishlist_page.current_series is not None
+        ):
             self.wishlist_page.set_series_view(None)
         else:
             self.go_back_to_previous_page()
@@ -842,11 +852,17 @@ class MainWindow(QMainWindow):
         if page_index == 0:
             self._ensure_tab_page(t_stack.tab_index)
             if t_stack.tab_index == 3 and self.collection_page is not None:
-                self.collection_page.load_lists()
+                if getattr(self, "collection_dirty", False):
+                    self.collection_page.load_lists()
+                    self.collection_dirty = False
             elif t_stack.tab_index == 4 and self.wishlist_page is not None:
-                self.wishlist_page.load_lists()
+                if getattr(self, "wishlist_dirty", False):
+                    self.wishlist_page.load_lists()
+                    self.wishlist_dirty = False
             elif t_stack.tab_index == 5 and self.analytics_page is not None:
-                self.analytics_page.load_data()
+                if getattr(self, "analytics_dirty", False):
+                    self.analytics_page.load_data()
+                    self.analytics_dirty = False
 
         elif page_index == 1 and state:
             detail_page = self._ensure_detail_page(t_stack)

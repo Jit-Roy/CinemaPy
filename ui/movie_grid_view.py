@@ -12,6 +12,7 @@ from PySide6.QtCore import (
     QSize,
     Qt,
     QThreadPool,
+    QTimer,
     Signal,
 )
 from PySide6.QtGui import (
@@ -382,6 +383,12 @@ class VirtualizedCardGrid(QListView):
         self.on_status_change = on_status_change
         self.on_movie_click = on_movie_click
         self.on_folder_click = on_folder_click
+        self._hover_row = -1
+        self._hover_btn = None
+        self._in_flight_urls: dict[str, set[int]] = {}
+        self._in_flight_folders: dict[tuple[str, str], set[int]] = {}
+        self._active_workers: set = set()
+        self._pending_scroll_y: int | None = None
 
         self._model = CardListModel(self)
         self.setModel(self._model)
@@ -405,19 +412,45 @@ class VirtualizedCardGrid(QListView):
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
 
-        self._hover_row = -1
-        self._hover_btn = None
-        self._in_flight_urls: dict[str, set[int]] = {}
-        self._in_flight_folders: dict[tuple[str, str], set[int]] = {}
-        self._active_workers: set = set()
+    def _apply_pending_scroll(self, finalize: bool = False) -> None:
+        if not shiboken6.isValid(self) or self._pending_scroll_y is None:
+            return
+        sb = self.verticalScrollBar()
+        target = self._pending_scroll_y
+        if sb.maximum() > 0:
+            sb.setValue(min(target, sb.maximum()))
+            if sb.maximum() >= target:
+                self._pending_scroll_y = None
+                return
+        if finalize:
+            self._pending_scroll_y = None
 
-    def set_items(self, items: list[dict]) -> None:
+    def _sync_item_statuses(self, items: list[dict]) -> None:
+        status_by_key = {}
+        for item in items:
+            if item.get("kind") == "movie":
+                m = item["data"]
+                status_by_key[(m.get("media_type", "movie"), m.get("id"))] = m.get("status")
+        for item in self._model._items:
+            if item.get("kind") == "movie":
+                m = item["data"]
+                key = (m.get("media_type", "movie"), m.get("id"))
+                if key in status_by_key:
+                    m["status"] = status_by_key[key]
+        self._model.notify_all()
+        self.viewport().update()
+
+    def set_items(self, items: list[dict], scroll_y: int = 0) -> None:
         self._hover_row = -1
         self._hover_btn = None
         self._in_flight_urls.clear()
         self._in_flight_folders.clear()
+        self._pending_scroll_y = max(0, int(scroll_y)) if scroll_y > 0 else None
         self._model.set_items(items)
         self._sync_grid_size()
+        if self._pending_scroll_y is not None:
+            self._apply_pending_scroll()
+            QTimer.singleShot(0, lambda: self._apply_pending_scroll(finalize=True))
 
     def append_items(self, items: list[dict]) -> None:
         self._model.append_items(items)
@@ -520,8 +553,10 @@ class VirtualizedCardGrid(QListView):
     def updateGeometries(self) -> None:
         super().updateGeometries()
         self.verticalScrollBar().setSingleStep(20)
+        self._apply_pending_scroll()
 
     def wheelEvent(self, event) -> None:
+        self._pending_scroll_y = None
         bar = self.verticalScrollBar()
         pixel_y = event.pixelDelta().y()
         angle_y = event.angleDelta().y()
@@ -714,6 +749,9 @@ class BaseLibraryPage(QWidget):
         self._load_gen = 0
         self._cached_movies: list[dict] = []
         self._workers: set = set()
+        self._scroll_positions: dict[tuple[str, str | None], int] = {}
+        self._active_view_key: tuple[str, str | None] = ("movie", None)
+        self._rendered_sig = None
 
         self.layout = QVBoxLayout(self)
         self.layout.setContentsMargins(0, 0, 0, 0)
@@ -756,8 +794,33 @@ class BaseLibraryPage(QWidget):
         self.body_stack.setCurrentIndex(1)
         self.layout.addWidget(self.body_stack, 1)
 
+    def _current_filter_type(self) -> str:
+        return "movie" if self.type_toggle.current == "Movies" else "tv"
+
+    def _save_active_scroll(self) -> None:
+        if self.body_stack.currentIndex() == 1 and self.grid_view.model().rowCount() > 0:
+            self._scroll_positions[self._active_view_key] = self.grid_view.verticalScrollBar().value()
+
+    @staticmethod
+    def _items_signature(items: list[dict]) -> tuple:
+        sig = []
+        for item in items:
+            kind = item.get("kind")
+            if kind == "folder":
+                sig.append((kind, item.get("media_type", "movie"), item.get("series_name"), item.get("count")))
+            else:
+                m = item["data"]
+                sig.append((kind, m.get("media_type", "movie"), m.get("id")))
+        return tuple(sig)
+
     def set_series_view(self, series_name):
+        self._save_active_scroll()
+        prev_series = self.current_series
         self.current_series = series_name
+        # Reset closed folder scroll so opening a different collection later starts cleanly at top,
+        # while the overview scroll under (filter_type, None) remains preserved.
+        if series_name is None and prev_series is not None:
+            self._scroll_positions.pop((self._active_view_key[0], prev_series), None)
         self.back_btn.setVisible(series_name is not None)
         if series_name:
             self.title_label.setText(f"{self.series_prefix}: {series_name}")
@@ -767,6 +830,8 @@ class BaseLibraryPage(QWidget):
 
     def _show_disconnected_state(self, session_expired: bool) -> None:
         self._cached_movies = []
+        self._scroll_positions.clear()
+        self._rendered_sig = None
         self.grid_view.clear_items()
         if session_expired:
             self.empty_label.setText(
@@ -823,15 +888,21 @@ class BaseLibraryPage(QWidget):
         self._render_movies(gen, all_movies, trigger_enrich=True)
 
     def _render_movies(self, gen: int, all_movies: list[dict], trigger_enrich: bool):
-        filter_type = "movie" if self.type_toggle.current == "Movies" else "tv"
+        filter_type = self._current_filter_type()
         movies = [m for m in all_movies if m.get("media_type", "movie") == filter_type]
 
         if not movies:
+            self._rendered_sig = None
+            self._active_view_key = (filter_type, self.current_series)
             self.grid_view.clear_items()
             media_text = "movies" if filter_type == "movie" else "TV series"
             self.empty_label.setText(f"Your {self.noun.lower()} is empty. {self.empty_verb.format(media=media_text)}")
             self.body_stack.setCurrentIndex(0)
             return
+
+        view_key = (filter_type, self.current_series)
+        if self._active_view_key == view_key:
+            self._save_active_scroll()
 
         self.body_stack.setCurrentIndex(1)
         items, reset_series = LibraryListPage.build_items(movies, filter_type, self.current_series)
@@ -839,7 +910,14 @@ class BaseLibraryPage(QWidget):
             self.set_series_view(None)
             return
 
-        self.grid_view.set_items(items)
+        sig = self._items_signature(items)
+        if self._active_view_key == view_key and self._rendered_sig == sig:
+            self.grid_view._sync_item_statuses(items)
+        else:
+            saved_scroll = self._scroll_positions.get(view_key, 0)
+            self.grid_view.set_items(items, scroll_y=saved_scroll)
+            self._active_view_key = view_key
+            self._rendered_sig = sig
 
         if trigger_enrich and filter_type == "movie":
             import tmdb_api
